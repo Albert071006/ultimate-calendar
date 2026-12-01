@@ -62,6 +62,14 @@ describe('main assistant local ledger commands',()=>{
     expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
     expect(ledger.snapshot().entries).toContainEqual(expect.objectContaining({ amountCents: 6372, cashflows: [{accountId:'alipay', deltaCents:6372}] }));
   });
+  it('saves the stated second-hand sale price to Alipay when the device name contains a number', async () => {
+    const sale = { kind: 'asset_sale', title: '合成手机转让', category: '资产变现', date: '2026-10-23', month: '2026-10',
+      amountCents: 338700, assetSaleCents: 338700, personalCents: 0, cashflows: [{ accountId: 'alipay', deltaCents: 338700 }] };
+    const { controller, ledger } = setup([route, { kind: 'mutate', changes: [{ type: 'createEntry', key: 'new:0', values: sale }] }]);
+    const result = await controller.command({ operationId: 'synthetic-device-sale', text: 'iPhone17卖二手3387到支付宝' });
+    expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
+    expect(ledger.snapshot().entries).toEqual([expect.objectContaining(sale)]);
+  });
   it('asks how much was received when a text-only request gives no amount', async () => {
     const { controller, ledger } = setup([route, { kind: 'mutate', changes: [receiptProposal(3200)] }]);
     const before = ledger.snapshot();

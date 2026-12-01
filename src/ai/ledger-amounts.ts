@@ -35,7 +35,49 @@ const scales: Record<string, number> = { 亿: 1e10, 万: 1e6, 千: 1e5, 百: 1e4
 const foreignBefore = new RegExp('(?:' + foreignCurrency.source + ')\\s*$', 'i');
 const foreignAfter = new RegExp('^\\s*(?:' + foreignCurrency.source + ')', 'i');
 const numberPattern = '(?:[+-]?\\d+(?:\\.\\d+)?|' + chineseNumber + '(?:点[' + digits + ']+)?)';
-const amountPattern = new RegExp('(?:人民币\\s*|¥\\s*)?(' + numberPattern + ')\\s*([亿万千百](?:元|块钱?)?|元|圆|块钱?|角|毛钱?|分钱?)?', 'g');
+const rmbPrefix = /(?:人民币|¥)\s*/;
+const rmbUnit = /[亿万千百](?:元|块钱?)?|元|圆|块钱?|角|毛钱?|分钱?/;
+const amountPattern = new RegExp('(?:' + rmbPrefix.source + ')?(' + numberPattern + ')\\s*(' + rmbUnit.source + ')?', 'g');
+const hasCurrency = (match: RegExpExecArray) => !!match[2] || rmbPrefix.test(match[0]);
+
+// Match a whole model number, so a short generation cannot consume the start
+// of a longer price or a decimal. Only named series get this treatment.
+const deviceModel = new RegExp('(?<![a-z0-9])(?:' + [
+  /(?:iphone(?:[\s-]*se)?|ipad(?:[\s-]*(?:air|pro|mini))?|macbook[\s-]*(?:pro|air)|airpods(?:[\s-]*pro)?|apple[\s-]*watch[\s-]*(?:series|s|ultra)?)[\s-]*\d{1,2}/,
+  /(?:(?:huawei[\s-]*)?(?:mate|pura|nova)|(?:华为|huawei)[\s-]*p|(?:荣耀|honor)[\s-]*x|(?:honor[\s-]*)?magic|pixel|one[\s-]*plus|一加)[\s-]*\d{1,2}/,
+  /(?:(?:oppo[\s-]*)?(?:reno|find[\s-]*x)|iqoo(?:[\s-]*neo)?|neo|turbo|ace|redmi(?:[\s-]*(?:note|k))?|红米[\s-]*(?:note|k)|(?:真我|realme)[\s-]*gt)[\s-]*\d{1,2}/,
+  /(?:galaxy|三星)[\s-]*(?:[sa]|z[\s-]*(?:fold|flip))[\s-]*\d{1,2}|vivo[\s-]*[xy][\s-]*\d{1,3}/,
+  /(?:switch|ps|thinkpad[\s-]*x|surface[\s-]*pro|pocket|osmo[\s-]*action|xm|m)[\s-]*\d{1,2}/,
+  /(?:rtx|gtx)[\s-]*\d{3,4}|wh[\s-]*\d{4}[\s-]*xm[\s-]*\d{1,2}|a\d{1,2}m\d{1,2}/,
+  /(?:ios|android|win(?:dows)?|wi[\s-]*fi|usb|蓝牙)[\s-]*\d{1,2}(?:\.\d+)*/,
+].map(pattern => pattern.source).join('|') + ')(?!\\d|\\.\\d)', 'gi');
+const brandGeneration = /(?:苹果|小米|华为|荣耀|三星|索尼|魅族|联想|大疆|红米)[\s-]*\d{1,2}(?!\d|\.\d)/g;
+const deviceContext = /二手|回收|手机|贴膜|换屏|换电池|维修|置换|主板|镜头|机身|型号/;
+const modelSuffix = /^[\s-]*(?:(?:pro|max|plus|air|mini|ultra|se|fe|e)+(?![a-z])|版)/i;
+// Common RAM + storage configurations. An explicit currency marker on either
+// side leaves the addition to the amount parser ("8+128元", "¥8+128").
+const storagePair = new RegExp('(?<![\\d.]|' + rmbPrefix.source + ')' +
+  /(?:4|6|8|12|16|18|24|32|48|64|96|128)\s*(?:GB?)?\s*\+\s*/.source +
+  /(?:(?:32|64|128|256|512|1024|2048)(?:\s*GB?)?|[1248]\s*TB?)/.source +
+  '(?![\\da-z]|\\.\\d|\\s*(?:' + rmbUnit.source + '))', 'gi');
+const hardwareSpec = /(?<![\d.])\d+(?:\.\d+)?\s*(?:(?:[gt]b?|mb|mah|hz|w|mm|cm|ml)(?![a-z])|英?寸|代(?!付|收|垫|购|扣|金券)|号线)/gi;
+
+function deviceNumberOffsets(clause: string): Set<number> {
+  const offsets = new Set<number>();
+  function mark(token: RegExpExecArray) {
+    for (const digits of token[0].matchAll(/\d+/g)) offsets.add(token.index + digits.index);
+  }
+  for (const pattern of [deviceModel, storagePair, hardwareSpec]) {
+    for (const token of clause.matchAll(pattern)) mark(token);
+  }
+  for (const token of clause.matchAll(brandGeneration)) {
+    const after = clause.slice(token.index + token[0].length).trimStart();
+    // An immediately following capacity or RAM/storage pair also identifies a device.
+    const nextNumber = clause.length - after.length;
+    if (deviceContext.test(clause) || modelSuffix.test(after) || offsets.has(nextNumber)) mark(token);
+  }
+  return offsets;
+}
 
 function scaledCents(raw: string, scale: number): number {
   const arabic = /^[+-]?\d/.test(raw);
@@ -51,20 +93,26 @@ export function amountsIn(text: string): Amount[] {
   const clean = text.normalize('NFKC').replace(/(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))/g, '')
     .replace(/(?:尾号|尾数|卡号(?:后[四4]位)?|末四位|末4位|订单号|编号|单号|流水号)\s*[:#]?\s*[A-Za-z0-9-]+/gi, ' ')
     .replace(/(?:19|20)\d{2}\.\d{1,2}\.\d{1,2}|\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?|\d{1,2}[-/]\d{1,2}|\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}[点时]\d{1,2}分?/g, ' ')
-    .replace(/(?:第\s*)?\d+(?:\.\d+)?\s*(?:月份?|分钟|小时|公斤|GB|TB|[年月日号点时岁折%期页次人件份张笔个瓶杯天斤])/gi, ' ')
+    .replace(/(?:第\s*)?\d+(?:\.\d+)?\s*(?:月份?|分钟|小时|公斤|号(?!线)|[年月日点时岁折%期页次人件份张笔个瓶杯天斤])/gi, ' ')
     .replace(/(?:汇率|汇价)\s*[:约是为]?\s*\d+(?:\.\d+)?/g, ' ');
   const amounts: Amount[] = [];
   let previousEnd = 0;
   for (const chunk of clean.matchAll(/[^,;；。！!？?\n、]+/g)) {
     const clause = chunk[0];
     if (/^\s*(?:别|不要|不用|不必)(?:再|另外|另行|单独)?(?:补|新增|新建|加|记)/.test(clause)) continue;
-    const matches = [...clause.matchAll(amountPattern)];
+    const deviceNumbers = deviceNumberOffsets(clause);
+    const matches = [...clause.matchAll(amountPattern)].filter(match => {
+      if (hasCurrency(match)) return true;
+      // The sign in e.g. "iPhone-17" or "16+512" belongs to the separator.
+      const numberStart = match.index + Number(/^[+-]/.test(match[0]));
+      return !deviceNumbers.has(numberStart);
+    });
     for (let index = 0; index < matches.length; index++) {
       const match = matches[index]!, raw = match[1]!, unit = match[2] ?? '';
       const prefix = clause.slice(0, match.index).trimEnd();
       let end = match.index + match[0].length, suffix = clause.slice(end).trimStart();
       if (foreignBefore.test(prefix) || foreignAfter.test(suffix)) continue;
-      if (!unit && (/^(?:月份?|年月|[年月日号点时份笔个人项次条张折%])/.test(suffix) || /(?:第|尾号|序号|编号|#)\s*$/.test(prefix))) continue;
+      if (!hasCurrency(match) && (/^(?:月份?|年月|[年月日号点时份笔个人项次条张折%])/.test(suffix) || /(?:第|尾号|序号|编号|#)\s*$/.test(prefix))) continue;
       const numeric = /^[+-]?\d/.test(raw);
       if (!numeric && !unit && !(raw.length > 1 && /[十百千万亿]/.test(raw) && /到|付|收|转|花|报销/.test(prefix + suffix))) continue;
       if (!unit && numeric && /^\d{11,}$/.test(raw)) continue;
