@@ -33,6 +33,9 @@ export function isLedgerClarificationAnswer(request: Request): boolean {
   if (!text || text.length > 80) return false;
   if (/提醒|安排|日历|日程|课表|上课|课程|任务|会议|开会|待办|截止|计划|取消|撤销|改成|改为|不是|不对|不要/.test(text)) return false;
   if (/^(?:是|是的|对|对的|没错|确认|确定|可以|就是这个|都是不同笔|确实是另一笔|确认重复仍记|是，?单独新建)$/.test(text)) return true;
+  // A shared-purpose answer still goes through the ledger parser and all write checks.
+  if (/(?:项目|品名|用途|买的什么|什么费用)/.test(last.text) &&
+      /^(?:(?:这|那)?(?:[两二三四五几]笔|些))?都(?:是|算作|算)([\p{L}\d]{1,20})$/u.test(text)) return true;
   if (/^(?:选(?:择)?\s*)?(?:第\s*)?[1-5一二两三四五]\s*(?:个|项|种|条)$/.test(text)) return true;
   const amount = '(?:[¥￥]\\s*)?\\d+(?:\\.\\d{1,2})?\\s*(?:元|块钱?|毛钱?)?';
   const account = '(?:支付宝(?:余额)?|微信(?:余额|零钱)?|饭卡|校园卡|亲情卡|现金|银行卡|储蓄卡|(?:[\\p{Script=Han}]{2,12}银行|中行|招行|工行|农行|建行|交行|邮储)(?:卡|账户|余额)?(?:尾号\\s*\\d{2,6})?)';

@@ -14,6 +14,16 @@ const multi = '买游戏星港三十夜24.80支付宝，船票三十元微信';
 const topUp = { title: '林海画卷8充值', cents: 1600, account: 'wechat' };
 const secondKeyboard = { title: '白榆K7键盘', cents: 4500, account: 'alipay' };
 const adjacent = '林海画卷8充值16微信 买白榆K7键盘花45支付宝';
+const shipping = [
+  { title: '样书运费', cents: 1240, account: 'family' },
+  { title: '样书运费', cents: 3600, account: 'alipay' },
+];
+const shippingText = '样书运费12.4亲情卡加36支付宝';
+const unresolvedShipping = [
+  { role: 'user', text: shippingText },
+  { role: 'assistant', text: '已给出12.40元和36元，请确认每笔金额和对应项目。',
+    outcome: { domain: 'ledger', phase: 'clarification' } },
+];
 
 describe('ledger amount checks through the shared command RPC', () => {
   it.each([
@@ -35,7 +45,16 @@ describe('ledger amount checks through the shared command RPC', () => {
     { scenario: 'swapped wallets on adjacent purchases', text: adjacent, proposal: [{ ...topUp, account: secondKeyboard.account }, { ...secondKeyboard, account: topUp.account }], save: false },
     { scenario: 'swapped prices on adjacent purchases', text: adjacent, proposal: [{ ...topUp, cents: secondKeyboard.cents }, { ...secondKeyboard, cents: topUp.cents }], save: false },
     { scenario: 'game named without any purchase price', text: '用支付宝买游戏星港三十夜', proposal: [{ ...game, cents: 3000 }], save: false },
-  ])('$scenario', async ({ text, history, proposal, save }) => {
+    { scenario: 'a shared expense title and an account following each price', text: shippingText, proposal: shipping, save: true },
+    { scenario: 'the wallet amounts are right but the proposal is in reverse order', text: shippingText, proposal: [...shipping].reverse(), save: true },
+    { scenario: 'affirmation continues an unsaved request with both wallet amounts', text: '对', history: unresolvedShipping,
+      parserOnly: true, proposal: shipping, save: true },
+    { scenario: 'the user identifies both items after two failed clarifications', text: '都是运费', history: [
+      ...unresolvedShipping, { role: 'user', text: '对' }, unresolvedShipping[1]!,
+    ], parserOnly: true, proposal: shipping, save: true },
+    { scenario: 'agreeing does not authorize charging the wrong wallets', text: '对', history: unresolvedShipping, parserOnly: true,
+      proposal: [{ ...shipping[0]!, account: 'alipay' }, { ...shipping[1]!, account: 'family' }], save: false },
+  ])('$scenario', async ({ text, history, proposal, save, parserOnly }) => {
     const directory = mkdtempSync(join(tmpdir(), 'planner-amount-rpc-'));
     const changes = proposal.map(({ title, cents, account, itemPriceEvidence }: Purchase, index) => ({
       type: 'createEntry', key: `new:${index}`,
@@ -43,7 +62,7 @@ describe('ledger amount checks through the shared command RPC', () => {
       values: { kind: 'expense', date: '2026-09-18', month: '2026-09', title, category: '购物',
         amountCents: cents, personalCents: cents, cashflows: [{ accountId: account, deltaCents: -cents }] },
     }));
-    const responses = [{ kind: 'ledger', reply: '记账' }, { kind: 'mutate', changes }];
+    const responses = [...(parserOnly ? [] : [{ kind: 'ledger', reply: '记账' }]), { kind: 'mutate', changes }];
     const service = createRemoteService({
       dataDirectory: join(directory, 'data'), backupDirectory: join(directory, 'backups'),
       getApiKey: async () => 'synthetic-key', scheduleMonthlyAllowance: false,
@@ -73,6 +92,8 @@ describe('ledger amount checks through the shared command RPC', () => {
         expect(after.revision).toBe(before.revision + 1);
         expect(after.entries).toMatchObject(changes.map(change => change.values));
         expect(after.summary.personalCents - before.summary.personalCents).toBe(proposal.reduce((sum, item) => sum + item.cents, 0));
+        const familyPaid = proposal.filter(item => item.account === 'family').reduce((sum, item) => sum + item.cents, 0);
+        expect(after.summary.familyUsageCents - before.summary.familyUsageCents).toBe(familyPaid);
       } else {
         expect(after).toEqual(before);
       }

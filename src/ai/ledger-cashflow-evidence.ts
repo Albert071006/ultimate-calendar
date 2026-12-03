@@ -57,6 +57,22 @@ function evidenceByRow(text: string, rows: LedgerEntryDraft[], accounts: readonl
       chosen.set(entry.id, evidence);
     }
   }
+  const assigned = new Set<string>();
+  function attachPayment(targets: LedgerEntryDraft[], scope: string, payers: LedgerAccount[]): void {
+    const first = targets[0];
+    // Equal amounts and an identical project can identify multiple copies of
+    // the same purchase. Each stated wallet must cover one distinct draft.
+    if (payers.length === 1 && targets.length > 1 && first && targets.every(row =>
+      row.title === first.title && row.kind === first.kind && row.date === first.date && row.month === first.month &&
+      row.category === first.category && row.counterparty === first.counterparty)) {
+      const target = targets.find(row => !assigned.has(row.id) && row.cashflows.some(flow => flow.deltaCents !== 0) &&
+        row.cashflows.every(flow => !flow.deltaCents || flow.accountId === payers[0]!.id));
+      if (!target) { attach(targets, scope, false, true); return; }
+      targets = [target];
+    }
+    if (targets.length === 1) assigned.add(targets[0]!.id);
+    attach(targets, scope, targets.length > 1);
+  }
   let preceding: LedgerEntryDraft[] = [];
   for (const segment of clauses(text)) {
     const amounts = readAmounts(segment);
@@ -72,13 +88,18 @@ function evidenceByRow(text: string, rows: LedgerEntryDraft[], accounts: readonl
           const byPrice = rows.filter(entry => entry.amountCents === amount.cents);
           const byTitle = byPrice.filter(entry => amount.between.includes(entry.title));
           const targets = byTitle.length ? byTitle : byPrice;
-          attach(targets, bindings[index]!.scope, targets.length > 1);
+          attachPayment(targets, bindings[index]!.scope, bindings[index]!.accounts);
         }
       } else if (explicitFundingAccounts(accounts, segment).length) {
         attach(priced, segment, false, true);
       }
       // Principal and interest may share a sentence without an account for
       // either amount. A separate “均微信” clause can still identify both.
+      continue;
+    }
+    if (!shared && amounts.length === 1 && priced.length > 1) {
+      const named = priced.filter(row => titled.includes(row));
+      attachPayment(named.length ? named : priced, segment, explicitFundingAccounts(accounts, segment));
       continue;
     }
     attach(shared ? rows : preceding, segment, !shared && preceding.length > 1);

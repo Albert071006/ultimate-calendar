@@ -65,6 +65,14 @@ describe('pending command clarification chains', () => {
     expect(isLedgerClarificationAnswer({ text, history: chain })).toBe(false);
   });
 
+  it('recognizes a shared purpose only when it answers an open ledger question about the items', () => {
+    const history: History = [{ role: 'user', text: '样书寄送费用分两次付' },
+      { role: 'assistant', text: '请确认每笔对应的项目。', outcome: { domain: 'ledger', phase: 'clarification' } }];
+    expect(isLedgerClarificationAnswer({ text: '这两笔都是运费', history })).toBe(true);
+    expect(isLedgerClarificationAnswer({ text: '都是运费', history: chain })).toBe(false);
+    expect(isLedgerClarificationAnswer({ text: '都是运费吗？', history })).toBe(false);
+  });
+
   it('does not route attachment-only or selected-object commands as a plain clarification answer', () => {
     expect(isLedgerClarificationAnswer({ text: '是', history: chain, documents: [{ label: '合成.txt', text: '新内容' }] })).toBe(false);
     expect(isLedgerClarificationAnswer({ text: '是', history: chain, selected: [{ entity: 'task', id: 'a' }] })).toBe(false);

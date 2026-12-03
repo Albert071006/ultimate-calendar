@@ -222,50 +222,64 @@ function proposedAmounts(changes: Changes, snapshot: LedgerSnapshot, includeUnch
       rows.push({ cents: change.snapshot.balanceCents, title: '余额', labels: accountLabels([change.snapshot.accountId], changes, snapshot) });
     } else if (change.type === 'updateRules') {
       if (change.rules.monthlyAllowance.amountCents !== snapshot.rules.monthlyAllowance.amountCents)
-        rows.push({ cents: change.rules.monthlyAllowance.amountCents, title: '生活费', labels: [] });
+        rows.push({ cents: change.rules.monthlyAllowance.amountCents, title: '生活费',
+          labels: accountLabels([change.rules.monthlyAllowance.accountId], changes, snapshot) });
       if (change.rules.familyMonthlyLimitCents !== snapshot.rules.familyMonthlyLimitCents)
-        rows.push({ cents: change.rules.familyMonthlyLimitCents, title: '额度', labels: [] });
+        rows.push({ cents: change.rules.familyMonthlyLimitCents, title: '额度', labels: accountLabels(['family'], changes, snapshot) });
       if (change.rules.familyActualRemainingCents !== null && change.rules.familyActualRemainingCents !== snapshot.rules.familyActualRemainingCents)
-        rows.push({ cents: change.rules.familyActualRemainingCents, title: '剩余', labels: [] });
+        rows.push({ cents: change.rules.familyActualRemainingCents, title: '剩余', labels: accountLabels(['family'], changes, snapshot) });
     }
   }
   return rows;
 }
 
 const display = (values: number[]) => values.slice(0, 12).map(money).join('、') + (values.length > 12 ? '等' : '');
-const mismatch = (source: Amount[], rows: Proposed[]) => '你说的金额是' + display(source.map(a => a.cents)) + '，拟保存的金额是' +
-  (rows.length ? display(rows.map(row => row.cents)) : '（没有对应账目）') + '。请确认每笔实际金额和对应项目。';
+function mismatch(source: Amount[], rows: Proposed[]): string {
+  const sorted = (items: { cents: number }[]) => items.map(item => item.cents).sort((a, b) => a - b);
+  if (source.length > 1 && source.length === rows.length && sorted(source).join() === sorted(rows).join()) {
+    const quote = [...new Set(source.map(amount => amount.clause.trim()))].join('，').slice(0, 160);
+    const draft = rows.slice(0, 8).map(row => row.title.slice(0, 40) + ' ' + money(row.cents) +
+      (row.labels[0] && row.labels[0] !== row.title ? '（' + row.labels[0] + '）' : '')).join('、');
+    return '各笔金额都能找到，但项目或付款账户的对应关系与原话不符。你说的是「' + quote + '」，草稿为' + draft + '。请确认每笔对应的项目和账户。';
+  }
+  return '你说的金额是' + display(source.map(a => a.cents)) + '，拟保存的金额是' +
+    (rows.length ? display(rows.map(row => row.cents)) : '（没有对应账目）') + '。请确认每笔实际金额和对应项目。';
+}
 
 // Prefer an explicit title or account that identifies the particular clause,
 // then match distinct occurrences (including equal amounts in different rows).
 function matchAmounts(amounts: Amount[], rows: Proposed[]): boolean {
   if (amounts.length !== rows.length) return false;
-  const score = (text: string, row: Proposed) => (text.includes(row.title.normalize('NFKC')) ? 4 : 0) +
-    (row.itemText && text.includes(row.itemText) ? 2 : 0) +
-    Number(row.labels.some(label => text.includes(label)));
-  const scopes = new Map<Amount, string>();
+  const titleScore = (text: string, row: Proposed) => (row.title && text.includes(row.title.normalize('NFKC')) ? 4 : 0) +
+    (row.itemText && text.includes(row.itemText) ? 2 : 0);
+  const accountScore = (text: string, row: Proposed) => Number(row.labels.some(label => text.includes(label)));
+  const options: number[][] = [];
   for (let i = 0; i < amounts.length;) {
     const start = i, first = amounts[i++]!;
     while (i < amounts.length && amounts[i]!.clauseStart === first.clauseStart) i++;
-    if (i - start < 2) continue;
-    // A label at the start or end tells us which side of each amount names it.
-    // A shared whole-sentence score would apply the first wallet to every row.
     const last = amounts[i - 1]!;
-    const leading = Math.max(...rows.map(row => score(first.prefix, row)));
-    const trailing = Math.max(...rows.map(row => score(last.suffix, row)));
-    if (leading === trailing) continue;
+    // Titles and wallets can be on opposite sides of the very same amount.
+    // A shared title cannot distinguish between two rows or locate a wallet.
+    const direction = (score: typeof titleScore) => {
+      const spread = (text: string) => {
+        const scores = rows.map(row => score(text, row));
+        return Math.max(...scores) - Math.min(...scores);
+      };
+      return i - start > 1 ? spread(first.prefix) - spread(last.suffix) : 0;
+    };
+    const titleDirection = direction(titleScore), accountDirection = direction(accountScore);
     for (let index = start; index < i; index++) {
       const amount = amounts[index]!;
       const before = index === start ? amount.prefix : amount.between;
       const after = index + 1 === i ? amount.suffix : amounts[index + 1]!.between;
-      scopes.set(amount, leading > trailing ? before : after);
+      const scope = (side: number) => side > 0 ? before : side < 0 ? after : amount.clause;
+      const titles = rows.map(row => titleScore(scope(titleDirection), row));
+      const accounts = rows.map(row => accountScore(scope(accountDirection), row));
+      const titleMax = Math.max(...titles), accountMax = Math.max(...accounts);
+      options.push(rows.map((row, n) => titles[n] === titleMax && accounts[n] === accountMax && row.cents === amount.cents ? n : -1)
+        .filter(n => n >= 0));
     }
   }
-  const options = amounts.map(amount => {
-    const scores = rows.map(row => score(scopes.get(amount) ?? amount.clause, row));
-    const max = Math.max(...scores);
-    return rows.map((row, index) => scores[index] === max && row.cents === amount.cents ? index : -1).filter(index => index >= 0);
-  });
   const assigned = new Map<number, number>();
   function assign(i: number, seen: Set<number>): boolean {
     for (const row of options[i]!) {
@@ -380,13 +394,13 @@ export function ledgerAmountQuestion(request: CommandRequest, changes: Changes, 
           labels: originals.flatMap(item => [item.title, item.category]) };
       }) : entry.cashflows.map(flow => {
         const labels = accountLabels([flow.accountId], changes, snapshot);
-        return { cents: Math.abs(flow.deltaCents), title: labels[0] ?? '待确认账户', labels };
+        return { cents: Math.abs(flow.deltaCents), title: '', labels };
       });
       const explicitTotal = totals.length === 1 && totals[0]!.cents === entry.amountCents ? totals[0] : undefined;
       const allocated = source.amounts.filter(amount => amount !== explicitTotal);
       if (allocated.length === partRows.length && allocated.reduce((sum, amount) => sum + amount.cents, 0) === entry.amountCents) {
         if (!matchAmounts(allocated, partRows)) return '你说的分项金额是' + display(allocated.map(amount => amount.cents)) + '，拟保存' +
-          partRows.map(part => part.title + money(part.cents)).join('、') + '。请确认各项对应的金额。';
+          partRows.map(part => (part.title || part.labels[0] || '待确认账户') + money(part.cents)).join('、') + '。请确认各项对应的金额。';
         const earlier = evidence.at(-2)?.amounts.filter(amount => !secondary.test(amount.prefix));
         return earlier?.length === 1 && earlier[0]!.cents !== entry.amountCents ? mismatch(earlier, rows) : undefined;
       }

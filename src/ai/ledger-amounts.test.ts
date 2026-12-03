@@ -197,6 +197,54 @@ describe('device numbers in user-stated amounts', () => {
 });
 
 describe('user-stated ledger amounts', () => {
+  const freight = (cents: number, account: string, id = account) => {
+    const row = payment(cents, account, '合成配送');
+    if (row.type !== 'putEntry') throw new Error('Expected a payment');
+    row.entry.id = 'synthetic-shipment-' + id;
+    return row;
+  };
+  it.each(['合成配送12.6亲情卡加43支付宝', '合成配送43支付宝加12.6亲情卡', '合成配送亲情卡12.6加支付宝43'])(
+    'binds each wallet independently of the common title in %s', text => {
+      const request = { operationId: 'synthetic-shared-title', text };
+      const correct = [freight(1260, 'family'), freight(4300, 'alipay')];
+      for (const rows of [correct, [...correct].reverse()]) {
+        expect(ledgerAmountQuestion(request, rows, snapshot)).toBeUndefined();
+        expect(ledgerCashflowQuestion(request, rows, snapshot)).toBeUndefined();
+      }
+      const swapped = [freight(4300, 'family'), freight(1260, 'alipay')];
+      const question = ledgerAmountQuestion(request, swapped, snapshot);
+      expect(question).toContain(text);
+      expect(question).toContain('¥43.00（亲情卡）');
+      expect(question).toContain('¥12.60（支付宝余额）');
+      expect(ledgerCashflowQuestion(request, swapped, snapshot)).toBeTruthy();
+      expect(ledgerAmountQuestion(request, correct.slice(1), snapshot)).toBeTruthy();
+      expect(ledgerAmountQuestion(request, [freight(1260, 'family'), freight(4400, 'alipay')], snapshot)).toBeTruthy();
+    });
+  it('keeps the priced request during confirmation and a shared-title clarification', () => {
+    const clarification = { role: 'assistant' as const, text: '请确认对应项目', outcome: { domain: 'ledger' as const, phase: 'clarification' as const } };
+    const request = { operationId: 'synthetic-freight-follow-up', text: '都是合成配送', history: [
+      { role: 'user' as const, text: '合成配送12.6亲情卡加43支付宝' }, clarification, { role: 'user' as const, text: '对' }, clarification,
+    ] };
+    const rows = [freight(4300, 'alipay'), freight(1260, 'family')];
+    expect(ledgerAmountQuestion(request, rows, snapshot)).toBeUndefined();
+    expect(ledgerCashflowQuestion(request, rows, snapshot)).toBeUndefined();
+  });
+  it.each(['合成配送18亲情卡加18支付宝', '合成配送18亲情卡，18支付宝'])('uses each equal-priced occurrence once in %s', text => {
+    const request = { operationId: 'synthetic-equal-freight', text };
+    const correct = [freight(1800, 'alipay'), freight(1800, 'family')];
+    expect(ledgerAmountQuestion(request, correct, snapshot)).toBeUndefined();
+    expect(ledgerCashflowQuestion(request, correct, snapshot)).toBeUndefined();
+    const sameWallet = [freight(1800, 'family', 'first'), freight(1800, 'family', 'second')];
+    expect(ledgerCashflowQuestion(request, sameWallet, snapshot)).toBeTruthy();
+    expect(ledgerAmountQuestion(request, correct.slice(1), snapshot)).toBeTruthy();
+  });
+  it.each([false, true])('checks each cashflow of a single split charge (swapped=%s)', swapped => {
+    const request = { operationId: 'synthetic-split-freight', text: '合成配送12.6亲情卡加43支付宝' };
+    const row = freight(5560, 'family');
+    row.entry.cashflows = [{ accountId: 'alipay', deltaCents: swapped ? -1260 : -4300 }, { accountId: 'family', deltaCents: swapped ? -4300 : -1260 }];
+    expect(!!ledgerAmountQuestion(request, [row], snapshot)).toBe(swapped);
+    expect(!!ledgerCashflowQuestion(request, [row], snapshot)).toBe(swapped);
+  });
   it.each([
     ['合成费用1万到支付宝', 1000000], ['合成费用2万3千', 2300000], ['合成付款三块五', 350],
     ['合成付款一元五角二分', 152], ['合成付款一千二', 120000], ['合成付款一千零二', 100200],
