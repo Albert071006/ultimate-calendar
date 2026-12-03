@@ -2,7 +2,7 @@ import { LedgerContextIntentSchema, ledgerPromptContext, initialLedgerDetailIds 
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { ledgerAccounts, LedgerEntryDraftSchema, LedgerRulesSchema, formatLedgerMoney, ledgerToday, type LedgerSnapshot, type LedgerMutationRequest, type LedgerQuery, type LedgerEntry, type LedgerSummary, type LedgerAccountId, type LedgerRules } from '../shared/ledger';
-import { type LedgerIntent } from '../shared/ledger-command';
+import type { LedgerIntent, LedgerItemPriceEvidence } from '../shared/ledger-command';
 import type { CommandRequest } from '../shared/contracts';
 import type { ChatMessage } from './deepseek';
 import { WorkflowError } from './deepseek';
@@ -68,6 +68,7 @@ export function ledgerMessages(context: ReturnType<typeof ledgerContext>, reques
 先尊重用户明确指定的分类及已保存的自定义分类习惯；没有明确指定时，按本次交易的用途判断，同义的已有分类优先复用，避免仅因措辞不同创建重复类别。不能因为历史只有餐饮、最近一笔是餐饮或用同一个支付账户，就把本次其他消费也归为餐饮。例如“快递费12元支付宝”应归快递物流，“打车18元微信”归交通，“VPN14元支付宝”归软件服务，“早餐8元微信”归餐饮；这些只是分类示例，不是待记交易。购买食品后快递送达仍按食品用途分类，不能只看到“快递”一词就机械归为快递物流。交易已明确但分类信息不足时用其他，不默认餐饮，不因缺少分类而阻止已明确的记账。
 分类只是统计标签，不决定收支性质、金额、个人承担或账户资金流。更正已有账目时只修改用户授权字段；仅补账户、日期或更正金额时保留原分类，不顺带重分类，也不根据新分类规则批量改旧账。
 日常口语可省“花了、元”或空格，如“vpn14 支付宝”=VPN服务支出14元、支付宝，按北京时间今天；“早餐8微信”=早餐8元、微信。仍需区别产品型号和交易金额，例如仅有“iPhone14 支付宝”时金额未知，不机械地取14。只省略日期时沿用当天默认，不再要求补日期。
+商品、游戏、书名和型号可以带数字。先从用户原句分出完整名称、实际收付金额和账户，再为每笔生成账目。名称含数字且价格已给出时，在该条 createEntry 或 updateEntry 的 itemPriceEvidence 里逐字摘取 itemText（只含商品名称）和 priceText（只含该笔金额，原文有币种或单位时一并摘取）。例如“月港巡游3充值6.5支付宝”取“月港巡游3”和“6.5”，title 保留名称里的3，amountCents=650。同一句出现两笔时分别摘取各自的名称和金额。不能用名称中的数字补价格，也不能跨笔借用金额。原文确实缺价格才询问。
 分多句补全同一请求：先前用户“vpn14 支付宝”，助手问“记账还是日历？”，当前用户“记账”，说明此前VPN14元支付宝是要入账，信息已足够，应createEntry，不再问已知字段。先前用户“记账，买VPN”，助手问金额和账户，当前“14 支付宝”也应合并处理。反过来，已保存的“午饭20元”再补“支付宝”应updateEntry原笔，不新增；“谢谢”只说明无须继续，不再执行。没有真实交易描述而只说“记账”时才问项目与金额。记录读取：entryIndex 用 columns 定义列顺序、rows 保存逐条摘要，摘要不是完整账目。entries 仅含本轮已读取的完整记录；recordCount 是全账本数量，providedRecordCount 是索引数量，providedDetailCount 是完整记录数量，不能把索引当作全部账本。需要补充原记录时返回 {"kind":"read_entries","ids":["索引中的真实id"]}，应用读取后继续本次解析，不会因此保存账目。修改、作废、关联退款或还款前必须读取所引用记录的完整详情；不能凭摘要推算未提供字段。若索引没有足够目标，先使用query查找或询问，不编造id。schema=${JSON.stringify(z.toJSONSchema(LedgerContextIntentSchema))}
 金额全部用整数分，例如20元=2000，不能输出元作为分。人民币，北京时间消息当天默认日期；明确日期优先，date与month必须一致。新记录key用new:0、new:1；引用上下文实际id/version，禁止编造。date未知但月份已知设null保留dateNote，不能乱定单日。未提供交易时刻保留occurredAt=null；明确“刚刚/现在”才使用context.now。个人承担不明的AA保留personalCents=null，不虚构比例。
 普通expense amountCents实际付款，personalCents本人承担，cashflows实际账户负金额；未说账户用accountId:null，可先记真实消费再由服务追问。后续补充账户须updateEntry原笔，仅patch cashflows，不新建。更新只patch用户明确要求的字段，其他字段省略；金额更正需同步相关cashflows及已知个人承担，不能把AA个人份额猜成全额。所有更正note写原因。
@@ -88,13 +89,32 @@ query只返回时间/账户/分类/关键词过滤及detail=summary|entries|bala
 查询日期：用户明确指定年月或日期范围优先；“上周”等按真实今天计算from/to。“这里、这笔待收回、图表里的金额”等没指定日期时用context.defaultQueryMonth（正在查看的账单月份；未打开账单页则当前年月）。currentView只影响查询；新交易未说日期仍按context.now的北京时间今天，不按浏览月份或日历选中日期记账。需要更正/关联某笔记录而无法唯一定位时才询问，不凭金额盲配。重复检查由应用执行。模型不得确认重复。用户确认重复提醒时，应用只提交上次展示过的原草稿。undo仅用于明确撤销记账。未提供金额、收支方向有歧义、退款目标不明确或部分冲减分配不明时clarification。不要自行返回“已记账”。` }, ...assistantRequestMessages(ledgerPromptContext(context, detailIds), request.text, request.history, request)];
 }
 
-export function ledgerChanges(intent: Extract<LedgerIntent,{kind:'mutate'}>, snapshot: LedgerSnapshot, request: CommandRequest, knownIds: Set<string>, now = new Date().toISOString()): LedgerMutationRequest['changes'] {
-  const accountPlan = prepareLedgerAccounts(intent, snapshot, request);
+type LedgerMutationIntent = Extract<LedgerIntent, { kind: 'mutate' }>;
+
+function newLedgerEntryIds(intent: LedgerMutationIntent, operationId: string) {
   const newKeys = new Map<string,string>();
   for (const [index,change] of intent.changes.entries()) if (change.type === 'createEntry') {
     if (newKeys.has(change.key)) throw new WorkflowError('AI_RESPONSE','记账提案包含重复编号，请重试');
-    newKeys.set(change.key,`entry:${createHash('sha256').update(`${request.operationId}:${index}`).digest('hex')}`);
+    newKeys.set(change.key,`entry:${createHash('sha256').update(`${operationId}:${index}`).digest('hex')}`);
   }
+  return newKeys;
+}
+
+export function ledgerItemPrices(intent: LedgerMutationIntent, operationId: string) {
+  const evidence = new Map<string, LedgerItemPriceEvidence>();
+  const newKeys = newLedgerEntryIds(intent, operationId);
+  for (const change of intent.changes) {
+    if ((change.type === 'createEntry' || change.type === 'updateEntry') && change.itemPriceEvidence) {
+      const key = change.type === 'createEntry' ? change.key : change.id;
+      evidence.set(newKeys.get(key) ?? key, change.itemPriceEvidence);
+    }
+  }
+  return evidence;
+}
+
+export function ledgerChanges(intent: LedgerMutationIntent, snapshot: LedgerSnapshot, request: CommandRequest, knownIds: Set<string>, now = new Date().toISOString()): LedgerMutationRequest['changes'] {
+  const accountPlan = prepareLedgerAccounts(intent, snapshot, request);
+  const newKeys = newLedgerEntryIds(intent, request.operationId);
   const ref = (id: string) => { if (newKeys.has(id)) return newKeys.get(id)!; if (!knownIds.has(id)) throw new WorkflowError('AI_RESPONSE','未找到提案关联的原账目，请提供日期或项目'); return id; };
   const knownSnapshotIds = new Set(snapshot.balanceSnapshots.slice(-30).map(balance => balance.id));
   // A user-reported current balance covers the facts in this same command too,

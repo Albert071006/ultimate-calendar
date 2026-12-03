@@ -2,6 +2,11 @@ import { z } from 'zod';
 import { LedgerAccountIdSchema, LedgerAccountSchema, LedgerBalanceSnapshotDraftSchema, LedgerDateSchema, LedgerEntryDraftSchema, LedgerMutationRequestSchema, LedgerQuerySchema, LedgerQueryChoiceSchema, LedgerRulesSchema } from './ledger';
 
 const entryValues = LedgerEntryDraftSchema.omit({ id: true, sourceId: true, sourceKey: true, ruleKey: true, originalText: true });
+const itemPriceEvidence = z.strictObject({
+  itemText: z.string().trim().min(1).max(200),
+  priceText: z.string().trim().min(1).max(80),
+});
+export type LedgerItemPriceEvidence = z.infer<typeof itemPriceEvidence>;
 // Zod 4 applies an inner default even underneath .optional(). A patch must leave
 // omitted fields absent; otherwise an account-only correction wipes linked refunds.
 const entryPatch = entryValues.partial().extend({
@@ -16,8 +21,8 @@ const entryPatch = entryValues.partial().extend({
 });
 export const LedgerAIChangeSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('createAccount'), key: z.string().regex(/^new-account:\d+$/), name: LedgerAccountSchema.shape.name, kind: z.enum(['cash', 'stored']), aliases: LedgerAccountSchema.shape.aliases.max(30).default([]) }),
-  z.strictObject({ type: z.literal('createEntry'), key: z.string().regex(/^new:\d+$/), values: entryValues, confirmDuplicate: z.boolean().default(false) }),
-  z.strictObject({ type: z.literal('updateEntry'), id: z.string().min(1).max(200), expectedVersion: z.number().int().positive(), patch: entryPatch, note: z.string().max(2000) }),
+  z.strictObject({ type: z.literal('createEntry'), key: z.string().regex(/^new:\d+$/), values: entryValues, itemPriceEvidence: itemPriceEvidence.optional(), confirmDuplicate: z.boolean().default(false) }),
+  z.strictObject({ type: z.literal('updateEntry'), id: z.string().min(1).max(200), expectedVersion: z.number().int().positive(), patch: entryPatch, note: z.string().max(2000), itemPriceEvidence: itemPriceEvidence.optional() }),
   z.strictObject({ type: z.literal('voidEntry'), id: z.string().min(1).max(200), expectedVersion: z.number().int().positive(), note: z.string().max(2000) }),
   z.strictObject({ type: z.literal('setBalance'), accountId: LedgerAccountIdSchema, balanceCents: LedgerBalanceSnapshotDraftSchema.shape.balanceCents, date: LedgerDateSchema, asOf: LedgerBalanceSnapshotDraftSchema.shape.asOf, timing: z.enum(['current', 'historical']).default('historical'), note: z.string().max(2000) }),
   z.strictObject({ type: z.literal('updateRules'), patch: LedgerRulesSchema.partial().extend({ sameDayNewEntryOrder: LedgerRulesSchema.shape.sameDayNewEntryOrder.removeDefault().optional() }), note: z.string().max(2000) }),

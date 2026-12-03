@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { LedgerService } from '../ledger/service';
 import { LedgerEntryDraftSchema, type LedgerMutationRequest } from '../shared/ledger';
-import { amountsIn, ledgerAmountQuestion } from './ledger-amounts';
+import { amountsIn, ledgerAmountQuestion, ledgerItemAmountReader } from './ledger-amounts';
 import { ledgerCashflowQuestion } from './ledger-cashflow-evidence';
 
 const ledger = new LedgerService(':memory:');
@@ -14,6 +14,104 @@ function payment(cents: number, accountId = 'alipay', title = '合成消费'): L
 }
 const check = (text: string, cents: number) => ledgerAmountQuestion({ operationId: 'synthetic-check', text }, [payment(cents)], snapshot);
 const statedCents = (text: string) => amountsIn(text).map(amount => amount.cents);
+
+describe('original item names and their prices', () => {
+  const request = (text: string) => ({ operationId: 'synthetic-named-price', text });
+  const change = (cents: number, title: string) => payment(cents, 'alipay', title);
+  const hint = (itemText: string, priceText: string) => new Map([['synthetic-alipay', { itemText, priceText }]]);
+
+  it.each([
+    ['星屿2充值9.9支付宝', '星屿2充值', 990],
+    ['星屿2充值10支付宝', '星屿2', 1000],
+    ['星屿２ １０元', '星屿2', 1000],
+    ['付18元买《远航5：返程》', '远航5：返程', 1800],
+    ['《岚湾4：下一站》6元', '岚湾4：下一站', 600],
+    ['买墨湾三十夜花8块', '墨湾三十夜', 800],
+    ['买霁云 QX7，实付26.50元', '霁云 QX7', 2650],
+    ['买岚坂T47键盘89.90微信', '岚坂T47键盘', 8990],
+    ['星屿2充值2元', '星屿2', 200],
+    ['9.9买星屿2', '星屿2', 990],
+    ['付款23元买2件霁云T6', '霁云T6', 2300],
+  ] as const)('verifies the price in %s without a model dictionary', (text, title, cents) => {
+    expect(ledgerAmountQuestion(request(text), [change(cents, title)], snapshot)).toBeUndefined();
+    expect(ledgerAmountQuestion(request(text), [change(cents + 100, title)], snapshot)).toBeTruthy();
+  });
+
+  it('binds the amount to a quoted original item when the display title is a summary', () => {
+    const text = request('晴港3充值16.75支付宝');
+    const rows = [change(1675, '合成文娱支出')];
+    expect(ledgerAmountQuestion(text, rows, snapshot, hint('晴港3', '16.75'))).toBeUndefined();
+    for (const [item, price] of [['晴港', '3'], ['晴港3', '3'], ['晴港3', '6.75'], ['幻港3', '16.75']]) {
+      expect(ledgerAmountQuestion(text, rows, snapshot, hint(item!, price!))).toBeTruthy();
+    }
+  });
+
+  it.each(['虚构星城2远征', '群岛2049续章2'])('accepts embedded numbers in an original item quote: %s', item => {
+    const text = request('购买' + item + '实付36.5元');
+    const rows = [change(3650, '合成商品')];
+    expect(ledgerAmountQuestion(text, rows, snapshot, hint(item, '36.5元'))).toBeUndefined();
+  });
+
+  it('does not reuse a prior pending price for a newly named product', () => {
+    const history = [{ role: 'user' as const, text: '合成铅笔23元' }, { role: 'assistant' as const,
+      text: '用哪个账户？', outcome: { domain: 'ledger' as const, phase: 'clarification' as const } }];
+    for (const name of ['云岚7', '月湾三十夜', '幻云笔刷']) {
+      expect(ledgerAmountQuestion({ ...request('买' + name), history }, [change(2300, name)], snapshot)).toContain('实际金额');
+    }
+  });
+
+  it.each(['合成午饭', '云岚2'])('allows the item name %s to answer an explicit question about the purchase', name => {
+    const history = [{ role: 'user' as const, text: '微信付了20' }, { role: 'assistant' as const,
+      text: '买的什么？', outcome: { domain: 'ledger' as const, phase: 'clarification' as const } }];
+    const rows = [payment(2000, 'wechat', name)];
+    expect(ledgerAmountQuestion({ ...request(name), history }, rows, snapshot)).toBeUndefined();
+    expect(ledgerAmountQuestion({ ...request('另外买了' + name), history }, rows, snapshot)).toContain('实际金额');
+  });
+
+  it.each(['微信买星桥三十夜', '买星桥3', '买霁云T7'])('cannot pay with the number in the name: %s', text => {
+    const name = text.split('买')[1]!;
+    for (const cents of [300, 700, 3000, 8800]) {
+      expect(ledgerAmountQuestion(request(text), [change(cents, name)], snapshot)).toContain('实际金额');
+      expect(ledgerAmountQuestion(request(text), [change(cents, '合成购买')], snapshot, hint(name, String(cents / 100)))).toContain('实际金额');
+    }
+  });
+
+  it('keeps real payments copied into titles and rejects swallowing an additional purchased item', () => {
+    expect(ledgerAmountQuestion(request('合成餐实付20元'), [change(2000, '合成餐实付20元')], snapshot)).toBeUndefined();
+    for (const [text, title] of [
+      ['午间餐20晚间餐30', '午间餐20晚间餐'],
+      ['午间餐20，晚间餐30', '午间餐20'],
+      ['札记实付20另买封套30', '札记实付20另买封套'],
+      ['购入墨盒18元，水彩30元', '购入墨盒18元'],
+    ]) expect(ledgerAmountQuestion(request(text!), [change(3000, title!)], snapshot)).toBeTruthy();
+    expect(ledgerAmountQuestion(request('远星28实付9元'), [change(900, '远星2')], snapshot)).toBeTruthy();
+    const merged = request('合成点心8微信画材实付20支付宝');
+    expect(ledgerAmountQuestion(merged, [change(2000, '合成消费')], snapshot, hint('合成点心8微信画材', '20'))).toBeTruthy();
+  });
+
+  it('matches items, real prices and their accounts in a compact list', () => {
+    const text = '墨湾4充值17微信 霁云8充值26支付宝';
+    const rows = [payment(2600, 'alipay', '霁云8'), payment(1700, 'wechat', '墨湾4')];
+    expect(ledgerItemAmountReader(rows)(text).map(a => [a.cents, a.between]))
+      .toEqual([[1700, '墨湾4充值'], [2600, '微信 霁云8充值']]);
+    expect(ledgerAmountQuestion(request(text), rows, snapshot)).toBeUndefined();
+    expect(ledgerAmountQuestion(request(text), rows.slice(0, 1), snapshot)).toBeTruthy();
+    const swapped = [payment(1700, 'alipay', '霁云8'), payment(2600, 'wechat', '墨湾4')];
+    expect(ledgerAmountQuestion(request(text), swapped, snapshot)).toBeTruthy();
+    const other = request('墨湾4充值17；霁云8充值26');
+    const summaries = [payment(1700, 'alipay', '合成首单'), payment(2600, 'wechat', '合成次单')];
+    const crossed = new Map([
+      ['synthetic-alipay', { itemText: '霁云8', priceText: '17' }],
+      ['synthetic-wechat', { itemText: '墨湾4', priceText: '26' }],
+    ]);
+    expect(ledgerAmountQuestion(other, summaries, snapshot, crossed)).toBeTruthy();
+    const misleading = new Map([
+      ['synthetic-alipay', { itemText: '墨湾4', priceText: '17' }],
+      ['synthetic-wechat', { itemText: '霁云8', priceText: '26' }],
+    ]);
+    expect(ledgerAmountQuestion(other, swapped, snapshot, misleading)).toBeTruthy();
+  });
+});
 
 describe('device numbers in user-stated amounts', () => {
   it.each([

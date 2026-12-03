@@ -3,10 +3,11 @@ import { ledgerEvidenceHistory, ledgerReceiptTurn } from '../shared/command-atta
 import { ledgerLoans } from '../shared/ledger-loans';
 import { formatLedgerMoney, ledgerAccounts, type LedgerMutationRequest, type LedgerSnapshot } from '../shared/ledger';
 import { ledgerSavedEntryLine } from './ledger';
+import { itemNumberEvidence, ledgerItems, type ItemPrices } from './ledger-item-prices';
 
 type Changes = LedgerMutationRequest['changes'];
-type Amount = { cents: number; clause: string; clauseStart: number; prefix: string; suffix: string; between: string };
-type Proposed = { cents: number; title: string; labels: string[] };
+type Amount = { cents: number; start: number; end: number; currency: boolean; clause: string; clauseStart: number; prefix: string; suffix: string; between: string };
+type Proposed = { cents: number; title: string; itemText?: string; labels: string[] };
 const money = (cents: number) => '¥' + formatLedgerMoney(cents);
 const digits = '零〇一二两三四五六七八九';
 const chineseNumber = '[' + digits + '十百千万亿]+';
@@ -89,12 +90,15 @@ function scaledCents(raw: string, scale: number): number {
 
 // Mask dates, times, identifiers and counters before recognizing shorthand
 // such as “午饭41.9支付宝”. Preserve decimal points in monetary amounts.
-export function amountsIn(text: string): Amount[] {
-  const clean = text.normalize('NFKC').replace(/(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))/g, '')
+function cleanText(text: string): string {
+  return text.normalize('NFKC').replace(/(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))/g, '')
     .replace(/(?:尾号|尾数|卡号(?:后[四4]位)?|末四位|末4位|订单号|编号|单号|流水号)\s*[:#]?\s*[A-Za-z0-9-]+/gi, ' ')
     .replace(/(?:19|20)\d{2}\.\d{1,2}\.\d{1,2}|\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?|\d{1,2}[-/]\d{1,2}|\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}[点时]\d{1,2}分?/g, ' ')
     .replace(/(?:第\s*)?\d+(?:\.\d+)?\s*(?:月份?|分钟|小时|公斤|号(?!线)|[年月日点时岁折%期页次人件份张笔个瓶杯天斤])/gi, ' ')
     .replace(/(?:汇率|汇价)\s*[:约是为]?\s*\d+(?:\.\d+)?/g, ' ');
+}
+
+function readAmounts(clean: string): Amount[] {
   const amounts: Amount[] = [];
   let previousEnd = 0;
   for (const chunk of clean.matchAll(/[^,;；。！!？?\n、]+/g)) {
@@ -130,11 +134,40 @@ export function amountsIn(text: string): Amount[] {
         suffix = clause.slice(end).trimStart();
         index++;
       }
-      amounts.push({ cents, prefix, suffix, clause, clauseStart: chunk.index, between: clean.slice(previousEnd, chunk.index + match.index).trim() });
+      const start = chunk.index + match.index;
+      amounts.push({ cents, prefix, suffix, clause, clauseStart: chunk.index, start, end: start + clause.slice(match.index, end).trimEnd().length,
+        currency: hasCurrency(match), between: clean.slice(previousEnd, start).trim() });
       previousEnd = chunk.index + end;
     }
   }
   return amounts;
+}
+
+export const amountsIn = (text: string): Amount[] => readAmounts(cleanText(text));
+
+function ledgerItemEvidenceReader(changes: Changes, itemPrices: ItemPrices) {
+  const items = ledgerItems(changes, itemPrices);
+  return (text: string) => {
+    const clean = cleanText(text);
+    const raw = readAmounts(clean);
+    const { hidden, unpriced } = itemNumberEvidence(clean, raw, items, (quote, cents) => {
+      const found = amountsIn(quote);
+      return found.length === 1 && found[0]!.cents === cents;
+    });
+    if (!hidden.size) return { amounts: raw, unpriced };
+    let end = 0;
+    const amounts = raw.filter(amount => !hidden.has(amount)).map(amount => {
+      const between = clean.slice(end, amount.start).trim();
+      end = amount.end;
+      return { ...amount, between };
+    });
+    return { amounts, unpriced };
+  };
+}
+
+export function ledgerItemAmountReader(changes: Changes, itemPrices: ItemPrices = new Map()) {
+  const read = ledgerItemEvidenceReader(changes, itemPrices);
+  return (text: string) => read(text).amounts;
 }
 
 function amountEditIn(amounts: Amount[]): { replacement: Amount; prior?: Amount; contrast?: boolean } | undefined {
@@ -175,7 +208,7 @@ function accountLabels(ids: (string | null)[], changes: Changes, snapshot: Ledge
   return accounts.filter(account => ids.includes(account.id)).flatMap(account => [account.name, ...account.aliases]);
 }
 
-function proposedAmounts(changes: Changes, snapshot: LedgerSnapshot, includeUnchanged: boolean): Proposed[] {
+function proposedAmounts(changes: Changes, snapshot: LedgerSnapshot, includeUnchanged: boolean, itemPrices: ItemPrices): Proposed[] {
   const rows: Proposed[] = [];
   for (const change of changes) {
     if (change.type === 'putEntry') {
@@ -183,7 +216,8 @@ function proposedAmounts(changes: Changes, snapshot: LedgerSnapshot, includeUnch
       // Normalization can update an old expense's personal share alongside an AA
       // receipt. Its unchanged gross amount is not another payment in the user's text.
       if ((!includeUnchanged && old?.amountCents === entry.amountCents) || entry.kind === 'adjustment') continue;
-      rows.push({ cents: entry.amountCents, title: entry.title, labels: accountLabels(entry.cashflows.map(flow => flow.accountId), changes, snapshot) });
+      rows.push({ cents: entry.amountCents, title: entry.title, itemText: itemPrices.get(entry.id)?.itemText.normalize('NFKC').trim(),
+        labels: accountLabels(entry.cashflows.map(flow => flow.accountId), changes, snapshot) });
     } else if (change.type === 'setBalance') {
       rows.push({ cents: change.snapshot.balanceCents, title: '余额', labels: accountLabels([change.snapshot.accountId], changes, snapshot) });
     } else if (change.type === 'updateRules') {
@@ -206,7 +240,9 @@ const mismatch = (source: Amount[], rows: Proposed[]) => '你说的金额是' + 
 // then match distinct occurrences (including equal amounts in different rows).
 function matchAmounts(amounts: Amount[], rows: Proposed[]): boolean {
   if (amounts.length !== rows.length) return false;
-  const score = (text: string, row: Proposed) => (text.includes(row.title) ? 2 : 0) + Number(row.labels.some(label => text.includes(label)));
+  const score = (text: string, row: Proposed) => (text.includes(row.title.normalize('NFKC')) ? 4 : 0) +
+    (row.itemText && text.includes(row.itemText) ? 2 : 0) +
+    Number(row.labels.some(label => text.includes(label)));
   const scopes = new Map<Amount, string>();
   for (let i = 0; i < amounts.length;) {
     const start = i, first = amounts[i++]!;
@@ -267,16 +303,25 @@ function fullSettlementCents(text: string, changes: Changes, snapshot: LedgerSna
 /** Ground actual receipt/payment amounts in the user's own words, before the
  * shared desktop/server mutation boundary. Never derive the user's evidence
  * from model notes, assistant replies or already-completed history. */
-export function ledgerAmountQuestion(request: CommandRequest, changes: Changes, snapshot: LedgerSnapshot): string | undefined {
+export function ledgerAmountQuestion(request: CommandRequest, changes: Changes, snapshot: LedgerSnapshot, itemPrices: ItemPrices = new Map()): string | undefined {
   const history = ledgerEvidenceHistory(request);
   const turns = [...history.filter(turn => turn.role === 'user').map(turn => turn.text), request.text];
-  const evidence = turns.map(text => {
-    const amounts = amountsIn(text);
-    return { text, amounts, edit: amountEditIn(amounts) };
-  }).filter(turn => turn.amounts.length);
-  const source = evidence.at(-1);
+  const read = ledgerItemEvidenceReader(changes, itemPrices);
+  const allTurns = turns.map(text => {
+    const { amounts, unpriced } = read(text);
+    return { text, amounts, unpriced, edit: amountEditIn(amounts) };
+  });
+  const evidence = allTurns.filter(turn => turn.amounts.length);
+  const latest = allTurns.at(-1)!;
+  // A bare item can answer “买的什么？” for an already-priced transaction.
+  // A new purchase during an account/price clarification needs its own price.
+  const question = history.at(-1);
+  const answersItemQuestion = question?.role === 'assistant' && question.outcome?.domain === 'ledger' &&
+    /买的?(?:了|是)?什么|(?:什么|哪(?:个|一?[件款项笔种]))[^，。！？?]{0,6}(?:商品|东西|消费|项目|用途|产品|费用)|(?:商品|项目|产品|用途|品名|名称).{0,8}(?:什么|哪个|哪项|是[？?])|(?:说明|提供|补充).{0,6}(?:商品|项目|品名|用途)/.test(question.text) &&
+    !/(?:另外|另[一1]笔|又|还|再|新)(?:[，,\s]*(?:买|购|记|付|花|充))/.test(latest.text);
+  const source = latest.unpriced && !latest.amounts.length && !answersItemQuestion ? undefined : evidence.at(-1);
   if (!source) {
-    const rows = proposedAmounts(changes, snapshot, false);
+    const rows = proposedAmounts(changes, snapshot, false, itemPrices);
     if (!rows.length) return;
     if (turns.some(turn => foreignCurrency.test(turn))) return '账本按人民币记账。请补充这笔交易实际折合的人民币金额。';
     // The existing attachment flow reads the requested receipts directly.
@@ -294,7 +339,7 @@ export function ledgerAmountQuestion(request: CommandRequest, changes: Changes, 
   const priorAmount = editSource?.edit?.prior;
   const replacement = source === editSource ? statedReplacement : source.amounts.length === 1 && statedReplacement ? source.amounts[0] : undefined;
   if (statedReplacement && priorAmount) {
-    const rows = proposedAmounts(changes, snapshot, true);
+    const rows = proposedAmounts(changes, snapshot, true, itemPrices);
     const edits = changes.filter(change => change.type === 'putEntry');
     if (editSource?.edit?.contrast) {
       const target = contrastTarget(request, history.length, turns.join('\n'), priorAmount.cents, snapshot);
@@ -310,8 +355,9 @@ export function ledgerAmountQuestion(request: CommandRequest, changes: Changes, 
   }
 
   const amountEdit = !!replacement || /(?:更正|改一下|改下|修改)(?:这笔|原笔|那笔)?(?:的)?(?:实际)?金额/.test(source.text);
-  const rows = proposedAmounts(changes, snapshot, amountEdit);
+  const rows = proposedAmounts(changes, snapshot, amountEdit, itemPrices);
   if (!rows.length && !amountEdit) return;
+  if (source.unpriced && !replacement) return '还不能把商品名称和原话中的价格逐笔对应。请补充每笔实际金额和对应项目。';
   if (source.amounts.some(amount => !Number.isSafeInteger(amount.cents)))
     return '请用人民币明确每笔金额，最多保留到分。';
   if (replacement && /(?:那|这|上|原)(?:一)?笔|原记录|原账目/.test(editSource!.text) &&

@@ -24,7 +24,7 @@ import { LedgerIntentSchema, LedgerCommandProposalSchema, LedgerDuplicateMatches
 import { confirmedLedgerDuplicate, duplicateReviewLines } from './ledger-duplicate-review';
 import { ledgerLoans } from '../shared/ledger-loans';
 import { validateLedgerQueryAccount, validateLedgerQueryAccountExists } from '../ai/ledger-accounts';
-import { ledgerChanges, ledgerContext, ledgerMessages, ledgerQueryReply, ledgerSavedReply } from '../ai/ledger';
+import { ledgerChanges, ledgerContext, ledgerItemPrices, ledgerMessages, ledgerQueryReply, ledgerSavedReply } from '../ai/ledger';
 import { ledgerToday } from '../shared/ledger';
 import { normalizeLedgerQueryScope, resolveLedgerQueryChoice } from '../ai/ledger-query';
 import { LedgerReimbursementClarification } from '../ai/ledger-reimbursements';
@@ -273,7 +273,8 @@ export function createController(options: ControllerOptions) {
             if (!duplicateApproval && (!prior?.ledgerProposal?.mutationRequest || !ledger.hasRecordedOperation(mutation.operationId))) {
               // Pending proposals stored by older clients may contain model-supplied approval.
               for (const change of mutation.changes) if (change.type === 'putEntry') change.confirmDuplicate = false;
-              const question = ledgerAmountQuestion(request, mutation.changes, snapshot) ?? ledgerCashflowQuestion(request, mutation.changes, snapshot);
+              const itemPrices = ledgerItemPrices(proposal.intent, request.operationId);
+              const question = ledgerAmountQuestion(request, mutation.changes, snapshot, itemPrices) ?? ledgerCashflowQuestion(request, mutation.changes, snapshot, itemPrices);
               if (question) {
                 proposal.intent = { kind: 'clarification', question: '本次整批账目尚未保存。' + question };
                 delete proposal.mutationRequest;

@@ -2,8 +2,11 @@ import type { CommandRequest } from '../shared/contracts';
 import { isLedgerClarificationAnswer } from '../shared/command-continuation';
 import { ledgerEvidenceHistory } from '../shared/command-attachments';
 import { ledgerAccounts, type LedgerAccount, type LedgerEntryDraft, type LedgerMutationRequest, type LedgerSnapshot } from '../shared/ledger';
-import { amountsIn } from './ledger-amounts';
+import type { LedgerItemPriceEvidence } from '../shared/ledger-command';
+import { ledgerItemAmountReader } from './ledger-amounts';
 import { explicitFundingAccounts } from './ledger-accounts';
+
+type AmountReader = ReturnType<typeof ledgerItemAmountReader>;
 
 function clauses(text: string): string[] {
   return text.normalize('NFKC').replace(/(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))/g, '')
@@ -24,7 +27,7 @@ function paymentWords(text: string, entry: LedgerEntryDraft): string {
 // Accept a consistent account-before-amount or amount-before-account list.
 // The gap between adjacent amounts contains only the local account evidence,
 // unlike the full prefix/suffix which also includes the other transactions.
-function amountAccounts(clause: string, accounts: readonly LedgerAccount[], amounts: ReturnType<typeof amountsIn>) {
+function amountAccounts(clause: string, accounts: readonly LedgerAccount[], amounts: ReturnType<AmountReader>) {
   if (!amounts.length) return [];
   if (amounts.length === 1) return [{ scope: clause, accounts: explicitFundingAccounts(accounts, clause) }];
   const before = amounts.map(amount => ({ scope: amount.between, accounts: explicitFundingAccounts(accounts, amount.between) }));
@@ -42,7 +45,7 @@ function amountAccounts(clause: string, accounts: readonly LedgerAccount[], amou
 
 type RowEvidence = { text: string; ambiguous: string[]; unresolved: boolean };
 
-function evidenceByRow(text: string, rows: LedgerEntryDraft[], accounts: readonly LedgerAccount[]): Map<string, RowEvidence> {
+function evidenceByRow(text: string, rows: LedgerEntryDraft[], accounts: readonly LedgerAccount[], readAmounts: AmountReader): Map<string, RowEvidence> {
   if (rows.length === 1) return new Map([[rows[0]!.id, { text, ambiguous: [], unresolved: false }]]);
   const chosen = new Map<string, RowEvidence>();
   function attach(entries: LedgerEntryDraft[], segment: string, ambiguous = false, unresolved = false): void {
@@ -56,7 +59,7 @@ function evidenceByRow(text: string, rows: LedgerEntryDraft[], accounts: readonl
   }
   let preceding: LedgerEntryDraft[] = [];
   for (const segment of clauses(text)) {
-    const amounts = amountsIn(segment);
+    const amounts = readAmounts(segment);
     const titled = rows.filter(entry => segment.includes(entry.title));
     const priced = rows.filter(entry => amounts.some(amount => amount.cents === entry.amountCents));
     if (titled.length || amounts.length) preceding = titled.length ? titled : priced;
@@ -83,7 +86,7 @@ function evidenceByRow(text: string, rows: LedgerEntryDraft[], accounts: readonl
   return chosen;
 }
 
-function differentFlow(entry: LedgerEntryDraft, accounts: readonly LedgerAccount[], words: string, named: LedgerAccount[]): boolean {
+function differentFlow(entry: LedgerEntryDraft, accounts: readonly LedgerAccount[], words: string, named: LedgerAccount[], readAmounts: AmountReader): boolean {
   const flows = entry.cashflows.filter(flow => flow.deltaCents !== 0);
   if (entry.kind === 'transfer') {
     const sides = words.match(/(?:从|由)(.+?)(?:转入|转到|转至|到)(.+)/u);
@@ -98,7 +101,7 @@ function differentFlow(entry: LedgerEntryDraft, accounts: readonly LedgerAccount
   // elsewhere in the sentence, e.g. 微信零钱 20，银行卡实际扣款 80.
   const allocations = new Map<string, number>();
   for (const clause of clauses(words)) {
-    const amounts = amountsIn(clause);
+    const amounts = readAmounts(clause);
     const bindings = amountAccounts(clause, accounts, amounts);
     if (!bindings || !bindings.every(binding => binding.accounts.length === 1)) continue;
     for (const [index, amount] of amounts.entries()) {
@@ -119,7 +122,8 @@ function differentFlow(entry: LedgerEntryDraft, accounts: readonly LedgerAccount
   return false;
 }
 
-export function ledgerCashflowQuestion(request: CommandRequest, changes: LedgerMutationRequest['changes'], snapshot: LedgerSnapshot): string | undefined {
+export function ledgerCashflowQuestion(request: CommandRequest, changes: LedgerMutationRequest['changes'], snapshot: LedgerSnapshot,
+  itemPrices?: ReadonlyMap<string, LedgerItemPriceEvidence>): string | undefined {
   const accounts = new Map(ledgerAccounts(snapshot).map(account => [account.id, account]));
   for (const change of changes) if (change.type === 'putAccount') accounts.set(change.account.id, change.account);
   const directory = [...accounts.values()];
@@ -131,8 +135,9 @@ export function ledgerCashflowQuestion(request: CommandRequest, changes: LedgerM
     return old && !accountCorrection && JSON.stringify(old.cashflows) === JSON.stringify(change.entry.cashflows) ? [] : [change.entry];
   });
   if (!rows.length) return;
+  const readAmounts = ledgerItemAmountReader(changes, itemPrices);
   const turns = [request.text, ...ledgerEvidenceHistory(request).filter(turn => turn.role === 'user').map(turn => turn.text).reverse()]
-    .map(text => evidenceByRow(text, rows, directory));
+    .map(text => evidenceByRow(text, rows, directory, readAmounts));
   for (const row of rows) {
     // An explicit answer to a pending account question supersedes its earlier
     // evidence. Assistant turns and unrelated completed requests never qualify.
@@ -142,14 +147,14 @@ export function ledgerCashflowQuestion(request: CommandRequest, changes: LedgerM
       if (evidence.unresolved) return '尚不能确定原话中的账户对应哪笔金额。请分别说明项目、金额及实际收付账户。';
       for (const segment of evidence.ambiguous) {
         const payer = explicitFundingAccounts(directory, paymentWords(segment, row));
-        if (payer.length === 1 && differentFlow(row, directory, segment, payer))
+        if (payer.length === 1 && differentFlow(row, directory, segment, payer, readAmounts))
           return '有多笔同金额的账目，无法将每笔原话中的账户与草稿项目逐一对应。请把项目和实际收付账户分别列明。';
       }
       const words = paymentWords(evidence.text, row);
       if (!words) continue;
       const named = explicitFundingAccounts(directory, words);
       if (!named.length) continue;
-      if (differentFlow(row, directory, words, named)) {
+      if (differentFlow(row, directory, words, named, readAmounts)) {
         const proposed = [...new Set(row.cashflows.map(flow => accounts.get(flow.accountId ?? '')?.name ?? '待确认'))];
         return '「' + row.title.slice(0, 100) + '」原话提到' + named.slice(0, 4).map(account => account.name).join('、') +
           '，草稿的收付账户或分项不符（' + proposed.slice(0, 4).join('、') + '）。请确认实际账户及各自金额。';
