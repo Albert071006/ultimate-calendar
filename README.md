@@ -4,12 +4,12 @@
 
 **推荐使用「终极日历本地版」：下载安装即可使用，无需部署服务器、注册日历账号或进行设备配对。** 资料保存在自己的电脑上；需要 AI 时，填写自己的 DeepSeek API Key，由本机直接调用。它只提供桌面端，没有手机端或跨设备同步。
 
-[下载本地版 0.10.5（Windows x64）](https://github.com/Albert071006/ultimate-calendar/releases/download/v0.10.5/UltimateCalendar-Local-Setup-0.10.5.exe) · [服务器版与手机端 0.10.5](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.5) · [反馈问题](https://github.com/Albert071006/ultimate-calendar/issues)
+[下载本地版 0.10.6（Windows x64）](https://github.com/Albert071006/ultimate-calendar/releases/download/v0.10.6/UltimateCalendar-Local-Setup-0.10.6.exe) · [服务器版与手机端 0.10.6](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.6) · [反馈问题](https://github.com/Albert071006/ultimate-calendar/issues)
 
 | 版本 | 适合谁 | 资料与 AI |
 | --- | --- | --- |
-| [本地版](https://github.com/Albert071006/ultimate-calendar/releases/tag/v0.10.5) | 只在 Windows 电脑使用，下载安装即可 | 资料在本机，AI 由本机调用自己的 DeepSeek API Key |
-| [服务器版与手机端](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.5) | 希望手机与电脑共用资料，愿意维护常在线服务器 | 资料在自己的服务器，AI 由服务器调用，手机通过 HTTPS 网页/PWA 使用 |
+| [本地版](https://github.com/Albert071006/ultimate-calendar/releases/tag/v0.10.6) | 只在 Windows 电脑使用，下载安装即可 | 资料在本机，AI 由本机调用自己的 DeepSeek API Key |
+| [服务器版与手机端](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.6) | 希望手机与电脑共用资料，愿意维护常在线服务器 | 资料在自己的服务器，AI 由服务器调用，手机通过 HTTPS 网页/PWA 使用 |
 
 ## 开始使用
 
@@ -26,7 +26,7 @@
 - **日历和课表**：按分钟安排、拖动和调整时段，支持教学周、节次、单双周与重复活动。
 - **任务和目标**：普通任务默认只安排一个时段，完成或恢复该时段时同步任务状态。需要分次执行时，明确勾选「安排多个时段」；多时段任务保留各时段与整项任务的独立完成状态。「今天」列表按截止、安排或通知活动时间分组排序，未安排活动也能按时间显示。
 - **生活助手**：用中文查询和修改安排、任务及账目，支持选择或粘贴多图，每次请求合计最多 4 张图片；桌面可通过「读取文件」提取 Excel、Word、文字 PDF 等内容，手机暂不支持直接选择文档。需核对的操作先展示预览。桌面聊天框可滚轮翻看历史、拖动顶部调整高度。支持的模型可选关闭、低、高、最高思考强度，默认关闭；图片分析取决于模型的视觉能力。确定失败的请求可主动重试，结果未知时先核对回执。
-- **通知整理**：从手动导入、本机 QQ 或微信采集的消息、图片与文件中提取事项，先进入待判断列表，再由你接受、忽略或稍后决定。不同日期消息中的「明天」按各自发送日期解析；本机采集的晚到补充须关联可验证的原事项，避免把原因课程变成新活动。采集消息等待 15 秒合批，AI 优先分析正文，再分轮补充附件；总延迟仍取决于采集、排队和模型响应。
+- **通知整理**：从手动导入、本机 QQ 或微信采集的消息、图片与文件中提取事项，先进入待判断列表，再由你接受、忽略或稍后决定。不同日期消息中的「明天」按各自发送日期解析；本机采集的晚到补充须关联可验证的原事项，避免把原因课程变成新活动。采集消息默认等待 5 分钟合批，可在采集页调整。AI 优先分析正文，再分轮补充附件，总延迟仍取决于采集、排队和模型响应。
 - **个人背景**：在「我的 → 学期与节次」补充姓名、学号、班级、职务或负责事项，辅助判断通知是否相关。可结合同群近期已解析的名单与后续通知；身份或附件不完整时保留不确定性，不自动重跑历史消息。
 - **账本与借款**：分别记录实际付款与个人开销，支持 AA、代垫、退款、报销、转账及 CSV 导出；借入、借出、归还和收回本金单独统计，支持部分、跨月结清，并显示待还、待收和每笔剩余。已发生的亲情卡归还本金计入卡的已使用额，不重复计个人消费或收入。
 - **固定生活费**：启用并保存规则后，运行期间每 30 秒空闲检查已到月份，按指定账户记账；已有、撤销或作废月份不重记。本地版需保持应用运行，服务器版由常驻服务检查，不依赖打开账单，也不向支付平台核验到账。
@@ -36,6 +36,8 @@
 - **提醒、备份与更新**：提供 Windows 提醒、后台自动备份、备份状态与恢复、空间管理和应用内更新。普通操作先保存数据库，本机完整自动备份每天一次；服务器版约一分钟合并备份，减少操作等待。
 
 QQ 与微信采集都是需另行配置的可选功能。微信只读采集已同步到电脑的消息及已缓存、下载的附件，不自动操作微信下载；未就绪附件独立等待，不拖住其他消息。语音、视频不做内容分析。提醒需要日历进程保持运行，关机、休眠或退出期间不能即时通知。附件格式与其他边界见[本地版说明](docs/local-desktop.md)。
+
+**0.10.6 改善账单核对和群采集用量。** 生活助手区分型号、规格与付款金额，同名消费也逐笔核对付款账户。QQ 和微信采集页可调整合批时间、单独设置群分析思考强度，也可只在空闲半价时段自动分析。详见[本地版发布说明](docs/release-notes/0.10.6.md)和[服务器版发布说明](docs/release-notes/server-0.10.6.md)。
 
 **0.10.5 新增番茄钟和时间账单。** 从「今天」、任务或执行时段开始番茄倒计时或正向计时，切换页面后仍可在迷你计时条查看进度。「我的 → 专注统计」按日、周、月汇总实际投入。也可以请生活助手查时长、补录记录或启停本机计时。详见[本地版发布说明](docs/release-notes/0.10.5.md)和[服务器版发布说明](docs/release-notes/server-0.10.5.md)。
 
@@ -93,11 +95,11 @@ npm run smoke
 
 ## 服务器版与手机端
 
-[服务器版 Release](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.5) 单独提供 `UltimateCalendar-Server-Mobile-0.10.5.tar.gz`，内含已构建的 Node 后端、后台备份 worker、手机网页、systemd 配置、NGINX 示例与部署说明。你需要自行部署并维护常在线的 Linux 云服务器，项目不提供公共托管账号。目标服务器安装 Node.js 24 后即可运行部署包，无需再执行 `npm ci`；管理员还需配置域名、HTTPS 和持久资料目录。部署时完整保留 `cli.mjs` 和同次构建的 `backup-worker.cjs`。
+[服务器版 Release](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.6) 单独提供 `UltimateCalendar-Server-Mobile-0.10.6.tar.gz`，内含已构建的 Node 后端、后台备份 worker、手机网页、systemd 配置、NGINX 示例与部署说明。你需要自行部署并维护常在线的 Linux 云服务器，项目不提供公共托管账号。目标服务器安装 Node.js 24 后即可运行部署包，无需再执行 `npm ci`；管理员还需配置域名、HTTPS 和持久资料目录。部署时完整保留 `cli.mjs` 和同次构建的 `backup-worker.cjs`。
 
 部署后，手机打开自己的 HTTPS 地址，输入服务器生成的一次性码配对，再添加到主屏幕。服务器持续运行时，Windows 电脑可以关机；服务器停机或不可达时，共享读写与 AI 会受影响。每个服务实例是一套共享资料，适合自己或可信设备使用。
 
-同一 Release 还提供可选 Windows 标准版 `UltimateCalendar-Setup-0.10.5.exe`，可配置为连接该服务器；独立本地版不会连接服务器。两种桌面版分别安装、保存资料和更新，标准版继续使用 `latest.yml`。
+同一 Release 还提供可选 Windows 标准版 `UltimateCalendar-Setup-0.10.6.exe`，可配置为连接该服务器；独立本地版不会连接服务器。两种桌面版分别安装、保存资料和更新，标准版继续使用 `latest.yml`。
 
 [Linux 部署与手机使用步骤](docs/server-mobile-deployment.md) · [Windows 连接说明](docs/windows-cloud-mode.md) · [自托管开发与接口说明](docs/self-hosted.md)
 
