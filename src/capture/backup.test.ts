@@ -12,7 +12,7 @@ import { openDatabase } from '../storage/database';
 const directories: string[] = [], repositories: Repository[] = [], captures: CaptureStore[] = [];
 const managers: ReturnType<typeof makeRestoreManager>[] = [];
 function createRestoreManager(...args: Parameters<typeof makeRestoreManager>) { const manager = makeRestoreManager(...args); managers.push(manager); return manager; }
-const account = 'synthetic-account', group = 'synthetic-group', at = '2026-10-23T12:00:00+08:00', later = '2026-10-23T12:02:00+08:00';
+const account = 'synthetic-account', group = 'synthetic-group', at = '2026-10-23T12:00:00+08:00', later = '2026-10-23T12:05:00+08:00';
 function directory() { const dir = mkdtempSync(join(tmpdir(), 'calendar-capture-backup-')); directories.push(dir); return dir; }
 function setup(path: string) {
   const repository = createRepository(path), capture = createCaptureStore(path); repositories.push(repository); captures.push(capture);
@@ -57,6 +57,9 @@ describe('planner and QQ backup restoration', () => {
     task(repository, '备份内任务'); const sourceId = ingest(capture, 'backup-message', true);
     capture.sealBatches({ now: later }); const batch = capture.claimBatch(later)!; capture.startAttempt(batch.id, 'synthetic-input', later);
     const chosen = join(dir, 'chosen.sqlite'); createBackup(repository, chosen);
+    const legacyBackup = openDatabase(chosen);
+    legacyBackup.exec("UPDATE capture_meta SET payload=json_remove(payload,'$.batchWaitSeconds','$.analysisReasoningEffort','$.offPeakOnly') WHERE id='config'");
+    legacyBackup.close();
     expect(inspectBackupBundle(chosen).capture?.batches[0]?.status).toBe('requesting');
     task(repository, '备份后任务'); ingest(capture, 'later-message');
     const manager = createRestoreManager(repository, () => true, capture), preview = await manager.preview(chosen);
@@ -64,7 +67,7 @@ describe('planner and QQ backup restoration', () => {
     const result = await manager.confirm(preview.confirmationToken);
     expect(repository.snapshot().tasks.map(item => item.title)).toEqual(['备份内任务']);
     expect(capture.listMessages().items.map(item => item.messageId)).toEqual(['backup-message']);
-    expect(capture.config()).toMatchObject({ enabled: false, analysisEnabled: false });
+    expect(capture.config()).toMatchObject({ enabled: false, analysisEnabled: false, batchWaitSeconds: 300, analysisReasoningEffort: 'none', offPeakOnly: false });
     expect(capture.batch(batch.id)).toMatchObject({ status: 'uncertain', attempts: [{ status: 'uncertain' }] });
     expect(capture.readAttachmentBytes(capture.attachments(sourceId)[0]!.id)).toEqual(Buffer.from('synthetic attachment bytes'));
     const safety = inspectBackupBundle(result.safetyBackupPath);

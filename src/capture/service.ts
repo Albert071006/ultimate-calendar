@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CaptureConfigSchema, CaptureSnapshotSchema, capturePlatformLabel, type CapturePlatform } from '../shared/capture';
+import { CaptureConfigSchema, CaptureSnapshotSchema, capturePlatformLabel, deepSeekOffPeakDelayMs, isDeepSeekPeakTime, type CapturePlatform } from '../shared/capture';
 import { ImageDataUrlSchema } from '../shared/contracts';
 import { nowInstant } from '../domain/time';
 import { safeError, WorkflowError } from '../ai/deepseek';
@@ -83,16 +83,21 @@ export function createCaptureService(options: {
   let bridge: CaptureBridge | null = null;
   let health: BridgeHealth | null = null; let error: string | null = null; let lastReceivedAt: string | null = null;
   let timer: ReturnType<typeof setInterval> | null = null; let notifyTimer: ReturnType<typeof setTimeout> | null = null;
+  let offPeakWake: ReturnType<typeof setTimeout> | null = null; let offPeakWakeAt = 0;
+  let manualAnalyzeRequested = false; let manualThrough: string | undefined; let manualGeneration = 0;
+  const manualBatchIds = new Set<string>();
   let running = false; let historyRunning = false; let stopped = false; let suspended = false; let connectionGeneration = 0;
   let credentialGeneration = 0; let credentialsConfigured: boolean | null = null;
   let lastWechatPoll = 0;
   let lastWechatMediaRetry = 0;
+  let lastPeakMediaRetry = 0;
   let groupNames = new Map<string, string>(); let connectPromise: Promise<z.infer<typeof CaptureSnapshotSchema>> | null = null;
   function snapshot() {
     const state = health?.state, config = store.config();
     return CaptureSnapshotSchema.parse({ platform, config, connection: state === 'online' ? 'online' : state === 'account-mismatch' ? 'account-changed' : state === 'connecting' ? 'connecting' : state === 'error' ? 'error' : 'disconnected', accountLabel: health?.maskedAccount ?? null, accountName: health?.nickname ?? null, error: (error ?? health?.error)?.replaceAll('QQ', platformName) ?? null, lastReceivedAt, credentialConfigured: platform === 'wechat' ? !!health?.online : options.credentials.status().configured, analysisWaitingForKey: !!store.credentialPause(), stats: store.stats(), coverage: store.listCoverage(config.accountId ?? undefined).filter(item => config.groupIds.includes(item.groupId)) });
   }
   function emit() { if (!stopped && !notifyTimer) notifyTimer = setTimeout(() => { notifyTimer = null; if (!stopped) options.onChanged?.(snapshot()); }, 200); }
+  function clearManualAnalysis() { manualAnalyzeRequested = false; manualThrough = undefined; manualBatchIds.clear(); }
   function permitted(accountId: string, groupId: string, collection = true) { const config = store.config(); return !stopped && !suspended && (!collection || config.enabled) && config.accountId === accountId && config.groupIds.includes(groupId); }
   function ingest(raw: Raw) {
     const accountId = health?.accountId; if (!accountId || !permitted(accountId, string(raw.group_id))) return;
@@ -130,7 +135,10 @@ export function createCaptureService(options: {
       });
       await bridge.start(); emit(); return snapshot();
     })();
-    try { return await connectPromise; } finally { connectPromise = null; }
+    try { return await connectPromise; } finally {
+      connectPromise = null;
+      if (manualAnalyzeRequested || manualBatchIds.size) void tick();
+    }
   }
   async function getGroups() {
     if (!bridge || !health?.online) throw new WorkflowError('VALIDATION', `${platformName} 尚未在线，请先登录并连接采集组件`);
@@ -147,12 +155,13 @@ export function createCaptureService(options: {
       const groups = await getGroups(); if (next.groupIds.some(id => !groups.some(g => g.id === id))) throw new WorkflowError('VALIDATION', '所选群不属于当前在线账号，请刷新群列表');
     }
     store.saveConfig(next);
+    if (!next.analysisEnabled || next.accountId !== previous.accountId) clearManualAnalysis();
     if (intent.analysisIntent || next.analysisEnabled !== previous.analysisEnabled || bridgeChanged || next.accountId !== previous.accountId) store.clearCredentialPause();
     if (next.analysisEnabled && !previous.analysisEnabled) error = null;
     if (bridgeChanged || next.accountId !== previous.accountId) { ++connectionGeneration; bridge?.stop(); bridge = null; health = null; }
     emit();
     if (next.enabled) void backfill();
-    if (next.analysisEnabled) void tick(false);
+    if (next.analysisEnabled) void tick();
     return snapshot();
   }
   async function credentialsChanged(input: { configured: boolean; sourceId?: string; revision?: string | null }) {
@@ -162,7 +171,7 @@ export function createCaptureService(options: {
       : { changed: true, resumed: configured && store.resumeAfterCredentials(), paused: !configured && store.pauseForCredentials('NO_API_KEY') };
     if (!change.changed) return snapshot();
     ++credentialGeneration; credentialsConfigured = configured;
-    if (change.resumed) { error = null; void tick(false); }
+    if (change.resumed) { error = null; void tick(); }
     else if (change.paused) {
       error = '等待可用的 AI 密钥；QQ 消息继续收集，密钥同步后自动恢复分析';
     }
@@ -308,16 +317,47 @@ export function createCaptureService(options: {
       store.setAttachmentStatus(a.id, cause instanceof AttachmentDownloadError ? cause.status : 'failed', message, cause instanceof AttachmentDownloadError && cause.retryable);
     } finally { emit(); }
   }
-  async function tick(force = false) {
+  const paidAnalysisPaused = () => store.config().offPeakOnly && isDeepSeekPeakTime(Date.now());
+  function scheduleOffPeakWake() {
+    const config = store.config(), now = Date.now();
+    const delay = timer && config.analysisEnabled && config.accountId && config.groupIds.length && config.offPeakOnly ? deepSeekOffPeakDelayMs(now) : 0;
+    const wakeAt = delay ? now + delay : 0;
+    if (wakeAt === offPeakWakeAt) return;
+    if (offPeakWake) clearTimeout(offPeakWake);
+    offPeakWakeAt = wakeAt;
+    offPeakWake = delay ? setTimeout(() => { offPeakWake = null; offPeakWakeAt = 0; void tick(); }, delay) : null;
+  }
+  async function tick() {
     if (running || stopped || suspended || connectPromise) return;
+    scheduleOffPeakWake();
     const config = store.config(); if (!config.analysisEnabled) return;
     running = true;
+    const generation = manualGeneration;
     try {
-      store.sealBatches({ force, maxMessages: 20 });
+      const at = nowInstant();
+      const force = manualAnalyzeRequested;
+      store.sealBatches({ force, now: at });
+      // Keep the override for the batches in this manual run, including unfinished slices.
+      if (force) { manualThrough = at; manualAnalyzeRequested = false; }
       for (let n = 0; n < 5 && !stopped && !suspended && store.config().analysisEnabled; n++) {
         // Messages that arrived during the previous AI request can join the next turn.
-        if (n > 0) store.sealBatches({ maxMessages: 20 });
-        const batch = store.claimBatch(); if (!batch) break; emit();
+        if (n > 0) store.sealBatches();
+        const claimAt = nowInstant();
+        const peak = paidAnalysisPaused();
+        let batch = null;
+        for (const batchId of manualBatchIds) {
+          batch = store.claimBatch(claimAt, { batchId });
+          if (batch) break;
+          manualBatchIds.delete(batchId);
+        }
+        if (!batch && peak && manualThrough) {
+          batch = store.claimBatch(claimAt, { createdThrough: manualThrough });
+          if (!batch) manualThrough = undefined;
+        }
+        batch ??= store.claimBatch(claimAt, { resultReadyOnly: peak });
+        if (!batch) { manualThrough = undefined; break; }
+        const manual = manualBatchIds.has(batch.id) || !!manualThrough && Date.parse(batch.createdAt) <= Date.parse(manualThrough);
+        emit();
         let requestCredentialGeneration = credentialGeneration;
         try {
           if (!batch.result) for (const m of store.batchMessages(batch.id).filter(message => !isAddressedElsewhere(message))) for (const a of store.attachments(m.id)) {
@@ -342,8 +382,9 @@ export function createCaptureService(options: {
           }, refreshModelSettings: options.refreshModelSettings, getPriceQuote: options.getPriceQuote, getModelInputModalities: options.getModelInputModalities, runModel: options.runModel, afterRequest: () => {
             options.afterModelRequest?.();
             // Queue notices collected during this request before the partial batch yields its turn.
-            store.sealBatches({ maxMessages: 20 });
-          }, onProgress: options.onPlannerChanged, fetch: options.fetch, canContinue: () => permitted(batch.accountId, batch.groupId, false) && store.config().analysisEnabled });
+            store.sealBatches();
+          }, onProgress: options.onPlannerChanged, fetch: options.fetch, canContinue: () => permitted(batch.accountId, batch.groupId, false) && store.config().analysisEnabled,
+            canStartRequest: () => manual || !paidAnalysisPaused() });
           // Partial commits already notify through onProgress; a yield alone changes no planner data.
           if (store.batch(batch.id)?.status === 'applied') options.onPlannerChanged?.();
         } catch (cause) {
@@ -369,8 +410,16 @@ export function createCaptureService(options: {
         }
         emit();
       }
+      if (paidAnalysisPaused() && store.config().analysisEnabled && generation === manualGeneration && !stopped && !suspended) {
+        const retryMedia = platform === 'wechat' && !!health?.online && Date.now() - lastPeakMediaRetry >= 120_000;
+        if (retryMedia) lastPeakMediaRetry = Date.now();
+        for (const { message, attachment } of store.pendingAttachmentReads(!!health?.online, retryMedia)) {
+          if (generation !== manualGeneration || !store.config().analysisEnabled || !paidAnalysisPaused() || stopped || suspended) break;
+          if (permitted(message.accountId, message.groupId, false)) await processAttachment(message, attachment);
+        }
+      }
     } catch { error = 'QQ 分析队列暂时无法更新，请检查本地存储后再试'; }
-    finally { running = false; emit(); }
+    finally { running = false; emit(); if (generation !== manualGeneration) void tick(); }
   }
   return {
     snapshot, connect, configure, credentialsChanged, resumeAfterCloudKeySync, groups: getGroups,
@@ -390,24 +439,35 @@ export function createCaptureService(options: {
       const config = store.config(), stats = store.stats();
       if ((config.enabled || config.analysisEnabled && (stats.pendingBatches > 0 || stats.pendingMessages > 0)) && (platform === 'wechat' || await options.credentials.get())) await connect();
     },
-    stop() { stopped = true; suspended = true; ++connectionGeneration; if (timer) clearInterval(timer); timer = null; if (notifyTimer) clearTimeout(notifyTimer); notifyTimer = null; bridge?.stop(); },
+    stop() { stopped = true; suspended = true; ++connectionGeneration; clearManualAnalysis(); if (timer) clearInterval(timer); timer = null; if (offPeakWake) clearTimeout(offPeakWake); offPeakWake = null; offPeakWakeAt = 0; if (notifyTimer) clearTimeout(notifyTimer); notifyTimer = null; bridge?.stop(); },
     busy: () => running || historyRunning || !!connectPromise,
     suspendForRestore() { if (running || historyRunning || connectPromise) throw new WorkflowError('CONFLICT', 'QQ 正在处理消息，请稍后恢复'); suspended = true; ++connectionGeneration; bridge?.stop(); health = null; },
     async resume() { suspended = false; emit(); if (store.config().enabled) await connect(); },
     action(request: { action: 'analyze' | 'backfill' | 'retry' | 'reanalyze' | 'disconnect' | 'pause-analysis'; batchId?: string }) {
       if (request.action === 'pause-analysis') {
         store.clearCredentialPause(); store.saveConfig({ ...store.config(), analysisEnabled: false });
+        clearManualAnalysis();
         error = null; emit(); return snapshot();
       }
       if (request.action === 'disconnect') {
         if (running || historyRunning || connectPromise) throw new WorkflowError('CONFLICT', '当前采集或分析仍在处理，请暂停并等待后再解除绑定');
         store.clearCredentialPause(); store.saveConfig({ ...store.config(), accountId: null, groupIds: [], enabled: false, analysisEnabled: false });
+        clearManualAnalysis();
         ++connectionGeneration; bridge?.stop(); bridge = null; health = null; error = null; lastReceivedAt = null; groupNames.clear();
         emit(); return snapshot();
       }
       error = null;
       if (request.action === 'backfill') { if (!health?.online || !store.config().enabled) throw new WorkflowError('VALIDATION', `请先连接 ${platformName} 并启用所选群收集`); void backfill(); }
-      else { if (!store.config().analysisEnabled) throw new WorkflowError('VALIDATION', '分析已暂停，请先恢复自动分析'); if (request.action === 'retry') store.retryBatch(request.batchId!); if (request.action === 'reanalyze') store.reanalyzeBatch(request.batchId!); void tick(true); }
+      else {
+        if (!store.config().analysisEnabled) throw new WorkflowError('VALIDATION', '分析已暂停，请先恢复自动分析');
+        if (request.action === 'analyze') manualAnalyzeRequested = true;
+        else {
+          const batch = request.action === 'retry' ? store.retryBatch(request.batchId!) : store.reanalyzeBatch(request.batchId!);
+          manualBatchIds.add(batch.id);
+        }
+        ++manualGeneration;
+        void tick();
+      }
       emit(); return snapshot();
     },
     messages: store.listMessages, batches: store.listBatches,

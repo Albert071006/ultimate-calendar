@@ -7,7 +7,23 @@ export const capturePlatform = (accountId: string | null | undefined): CapturePl
 export const capturePlatformLabel = (platform: CapturePlatform) => platform === 'wechat' ? '微信' : 'QQ';
 
 /** Coalesce nearby arrivals without postponing the first message behind ongoing traffic. */
-export const CAPTURE_BATCH_WAIT_SECONDS = 15;
+export const CAPTURE_BATCH_WAIT_SECONDS = 300;
+
+const deepSeekClock = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Shanghai', weekday: 'short', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit',
+});
+
+/** Zero during off-peak hours, otherwise the delay to the current peak's end. */
+export function deepSeekOffPeakDelayMs(now: number): number {
+  const parts = Object.fromEntries(deepSeekClock.formatToParts(now).map(({ type, value }) => [type, value]));
+  if (parts.weekday === 'Sat' || parts.weekday === 'Sun') return 0;
+  const hour = Number(parts.hour);
+  const endHour = hour >= 9 && hour < 12 ? 12 : hour >= 14 && hour < 18 ? 18 : hour;
+  if (endHour === hour) return 0;
+  return ((endHour - hour) * 3600 - Number(parts.minute) * 60 - Number(parts.second)) * 1000 - new Date(now).getUTCMilliseconds();
+}
+
+export const isDeepSeekPeakTime = (now: number): boolean => deepSeekOffPeakDelayMs(now) > 0;
 
 /** Bridge credentials never belong to this transport contract. */
 export const LoopbackEndpointSchema = z.string().max(2000).refine(value => {
@@ -25,8 +41,11 @@ export const CaptureConfigSchema = z.strictObject({
   endpoint: LoopbackEndpointSchema.default('ws://127.0.0.1:43131'),
   flavor: z.enum(['napcat', 'snowluma']).default('napcat'),
   historyDays: z.literal(7).default(7),
-  // Legacy persisted field kept for compatibility; batching now uses CAPTURE_BATCH_WAIT_SECONDS.
+  // Legacy persisted field kept for compatibility.
   intervalSeconds: z.literal(120).default(120),
+  batchWaitSeconds: z.number().int().min(15).max(1800).default(CAPTURE_BATCH_WAIT_SECONDS),
+  analysisReasoningEffort: z.enum(['none', 'low', 'high', 'max', 'inherit']).default('none'),
+  offPeakOnly: z.boolean().default(false),
 }).refine(value => new Set(value.groupIds).size === value.groupIds.length, '群选择不能重复')
   .refine(value => value.accountId !== null || (!value.enabled && value.groupIds.length === 0), '启用采集或选择群之前需要确认账号')
   .refine(value => !value.accountId || !value.platform || capturePlatform(value.accountId) === value.platform, '采集账号与平台不匹配');

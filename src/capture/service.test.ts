@@ -64,7 +64,7 @@ describe('capture orchestration against real local OneBot websocket', () => {
       return successfulAnalysis();
     }, {}, request => request.action === 'get_group_list'
       ? [{ group_id: '200', group_name: '合成资料群' }, { group_id: '300', group_name: '合成通知群' }] : undefined);
-    await service.configure({ ...store.config(), enabled: true, groupIds: ['200', '300'] });
+    await service.configure({ ...store.config(), enabled: true, groupIds: ['200', '300'], batchWaitSeconds: 15 });
     const old = fromUnix(Date.now() / 1000 - 60)!;
     const messageId = store.ingest([{ accountId: '100', groupId: '200', messageId: 'long-document', sentAt: old,
       text: '', attachments: [{ name: 'synthetic.docx', kind: 'file' }] }], old).ids[0]!;

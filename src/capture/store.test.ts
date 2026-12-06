@@ -8,7 +8,7 @@ import { CaptureConfigSchema, LoopbackEndpointSchema } from '../shared/capture';
 import { openDatabase } from '../storage/database';
 
 const account = '900719925474099312345'; const group = '1234567890123456789';
-const t0 = '2026-10-23T12:00:00+08:00'; const t1 = '2026-10-23T12:01:00+08:00'; const t2 = '2026-10-23T12:02:00+08:00';
+const t0 = '2026-10-23T12:00:00+08:00'; const t1 = '2026-10-23T12:01:00+08:00'; const t2 = '2026-10-23T12:05:00+08:00';
 const stores: CaptureStore[] = []; const dirs: string[] = [];
 function make(path = ':memory:') { const store = createCaptureStore(path); stores.push(store); return store; }
 function enabled(store: CaptureStore) { store.saveConfig({ ...store.config(), enabled: true, accountId: account, groupIds: [group] }); }
@@ -143,10 +143,15 @@ describe('capture store', () => {
     expect(store.message(result.ids[0]!)!.segments).toHaveLength(1);
     expect(store.attachments(result.ids[0]!)[0]!.locator).toMatchObject({ path: 'C:/private.docx' });
   });
-  it('seals after 15 seconds from the first arrival despite legacy config and continuing traffic', () => {
-    const before = '2026-10-23T12:00:14+08:00', deadline = '2026-10-23T12:00:15+08:00';
-    const store = make(); enabled(store); store.ingest([incoming('m1')]);
-    expect(store.config().intervalSeconds).toBe(120);
+  it('defaults to five minutes from the first arrival for a legacy persisted config', () => {
+    const before = '2026-10-23T12:04:59.999+08:00', deadline = t2;
+    const dir = mkdtempSync(join(tmpdir(), 'qq-legacy-wait-')); dirs.push(dir); const path = join(dir, 'planner.sqlite');
+    const created = make(path); close(created);
+    const db = openDatabase(path);
+    db.prepare("UPDATE capture_meta SET payload=? WHERE id='config'").run(JSON.stringify({ enabled: true, accountId: account, groupIds: [group], intervalSeconds: 120 }));
+    db.close();
+    const store = make(path); store.ingest([incoming('m1')]);
+    expect(store.config()).toMatchObject({ intervalSeconds: 120, batchWaitSeconds: 300, analysisReasoningEffort: 'none', offPeakOnly: false });
     expect(store.sealBatches({ now: before })).toEqual([]);
     store.ingest([incoming('m2', { importedAt: before })]);
     const [batch] = store.sealBatches({ now: deadline }); expect(batch!.messageIds).toHaveLength(2);
@@ -156,17 +161,34 @@ describe('capture store', () => {
     expect(store.sealBatches({ now: deadline, force: true })).toEqual([]);
     expect(store.listBatches().total).toBe(2);
   });
-  it('uses arrival time for historical messages and preserves the service batch limit after restart', () => {
+  it('seals a full batch immediately and waits the configured duration for the remainder after restart', () => {
     const dir = mkdtempSync(join(tmpdir(), 'qq-batch-wait-')); dirs.push(dir); const path = join(dir, 'planner.sqlite');
     let store = make(path); enabled(store);
+    store.saveConfig({ ...store.config(), batchWaitSeconds: 15 });
     store.ingest(Array.from({ length: 21 }, (_, index) => incoming(`history-${index}`, { origin: 'history', sentAt: '2026-10-20T12:00:00+08:00' })));
     close(store); store = make(path);
-    expect(store.config().intervalSeconds).toBe(120);
+    expect(store.config().batchWaitSeconds).toBe(15);
+    const [full] = store.sealBatches({ now: t0, maxMessages: 20 });
+    expect(full?.origin).toBe('history');
+    expect(full!.messageIds).toHaveLength(20);
     expect(store.sealBatches({ now: '2026-10-23T12:00:14+08:00', maxMessages: 20 })).toEqual([]);
     const batches = store.sealBatches({ now: '2026-10-23T12:00:15+08:00', maxMessages: 20 });
-    expect(batches.map(batch => batch.messageIds.length)).toEqual([20, 1]);
+    expect(batches.map(batch => batch.messageIds.length)).toEqual([1]);
     expect(batches.every(batch => batch.origin === 'history')).toBe(true);
     expect(store.batchMessages(batches[0]!.id).every(message => message.sentAt === '2026-10-20T12:00:00+08:00')).toBe(true);
+  });
+  it('uses a custom three-minute window from the first import rather than the send time', () => {
+    const store = make(); enabled(store);
+    store.saveConfig({ ...store.config(), batchWaitSeconds: 180 });
+    store.ingest([incoming('earlier'), incoming('later', { sentAt: '2026-10-22T12:00:00+08:00', importedAt: t1 })]);
+    expect(store.sealBatches({ now: '2026-10-23T12:02:59+08:00' })).toEqual([]);
+    expect(store.sealBatches({ now: '2026-10-23T12:03:00+08:00' })[0]?.messageIds).toHaveLength(2);
+  });
+  it('seals the default maximum of 100 messages before the default wait elapses', () => {
+    const store = make(); enabled(store);
+    store.ingest(Array.from({ length: 101 }, (_, index) => incoming(`synthetic-${index}`)));
+    expect(store.sealBatches({ now: t0 }).map(batch => batch.messageIds.length)).toEqual([100]);
+    expect(store.stats().pendingMessages).toBe(1);
   });
   it('keeps individual send dates while limiting batch size and separating accounts/groups', () => {
     const store = make(); enabled(store);

@@ -20,6 +20,7 @@ import { reasoningRequest } from '../shared/ai-reasoning';
 import { AttachmentContextSchema, cachedAttachmentContext } from './attachment-context';
 import { compactCaptureMessages, CaptureDetailRequestSchema, type CaptureDetailEvidence } from './request-wire';
 import { effectiveMessageText } from './shared-card';
+import { isTrivialCaptureSlice } from './trivial-filter';
 export { attachmentEvidenceUnits } from './attachment-deduplication';
 
 export const ANALYSIS_VERSION = 'qq-v2';
@@ -343,7 +344,7 @@ function validateResponse(value: CaptureExtraction, units: AnalysisUnit[], exist
   }
 }
 /** Durable checkpoints precede every subsequent paid request; requests never retry implicitly. */
-export async function analyzeCapture(options: { store: CaptureStore; repository: Repository; batch: CaptureBatch; getApiKey(): Promise<string | null>; refreshModelSettings?(): Promise<void>; getPriceQuote?(model: string, currency: 'CNY' | 'USD'): PriceQuote | null; getModelInputModalities?(model: string): string[] | null; runModel?: ModelRequestRunner; afterRequest?(): void; onProgress?(): void; canContinue(): boolean; fetch?: typeof fetch; requestBudget?: number }): Promise<void> {
+export async function analyzeCapture(options: { store: CaptureStore; repository: Repository; batch: CaptureBatch; getApiKey(): Promise<string | null>; refreshModelSettings?(): Promise<void>; getPriceQuote?(model: string, currency: 'CNY' | 'USD'): PriceQuote | null; getModelInputModalities?(model: string): string[] | null; runModel?: ModelRequestRunner; afterRequest?(): void; onProgress?(): void; canContinue(): boolean; canStartRequest?(): boolean; fetch?: typeof fetch; requestBudget?: number }): Promise<void> {
   const { store, repository, batch } = options;
   if (batch.status === 'result-ready' || batch.status === 'applied') { applyCaptureResult(store, repository, batch, options.onProgress); return; }
   const prior = CheckpointSchema.safeParse(batch.result);
@@ -354,8 +355,13 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
   const prepared = prior.success ? null : prepareAnalysis(store, batch);
   const plan = prior.success ? prior.data : { ...prepared!, units: prepared!.units.map(saveUnit) };
   const { units: actualUnits, warnings } = prior.success ? hydrateUnits(store, batch, prior.data) : prepared!;
-  const recipients: RecipientContexts = new Map(store.batchMessages(batch.id).map(message => [message.id, recipientContext(message)]));
+  const batchMessagesById = new Map(store.batchMessages(batch.id).map(message => [message.id, message]));
+  const recipients: RecipientContexts = new Map([...batchMessagesById].map(([id, message]) => [id, recipientContext(message)]));
   const eligible = (unit: AnalysisUnit) => recipients.get(unit.messageId)?.audience !== 'others';
+  const originalById = (id: string) => {
+    const message = batchMessagesById.get(id);
+    return message && { ...message, audience: recipients.get(id)!.audience, hasAttachments: store.attachments(id).length > 0 };
+  };
   const modalities = options.getModelInputModalities?.(settings.model);
   if (modalities && !modalities.includes('image') && actualUnits.some(unit => eligible(unit) && unit.imageDataUrl)) throw new WorkflowError('VALIDATION', '当前选定模型不支持图片；请切换到支持图片的模型后重读资料，原图仍保留');
   const profile = locationProfile(settings);
@@ -378,6 +384,9 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
     return rank(a) - rank(b);
   });
   const runModel: ModelRequestRunner = options.runModel ?? (work => work());
+  const checkRequestAllowed = () => {
+    if (!options.canContinue() || options.canStartRequest?.() === false) throw new WorkflowError('CANCELLED', '分析已暂停，已完成的分片结果保留；恢复分析后继续');
+  };
   let paidRequests = 0;
   for (let requestIndex = 0; requestIndex < requests.length; requestIndex++) {
     const units = requests[requestIndex]!;
@@ -385,7 +394,8 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
     if (checkpoint.completed.some(c => c.key === key)) continue;
     if (checkpoint.pendingResponse && checkpoint.pendingResponse.key !== key) throw new WorkflowError('CONFLICT', '已保存回答与当前分片顺序不符，停止重复付费');
     const eligibleUnits = units.filter(eligible);
-    if (!eligibleUnits.length && !checkpoint.pendingResponse) {
+    const details = checkpoint.detailRequests?.find(request => request.key === key);
+    if (!checkpoint.pendingResponse && (!eligibleUnits.length || !details && isTrivialCaptureSlice(eligibleUnits, originalById))) {
       checkpoint.completed.push({ key, value: { candidates: [] } });
       store.checkpointResult(batch.id, checkpoint);
       applyCaptureProgress(repository, batch, checkpoint, actualUnits, eligible, warnings, options.onProgress);
@@ -433,21 +443,23 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
     if (paidRequests >= Math.max(1, options.requestBudget ?? Infinity)) {
       store.yieldBatch(batch.id); return;
     }
+    checkRequestAllowed();
     await runModel(async () => {
-      if (!options.canContinue()) throw new WorkflowError('CANCELLED', '分析已暂停，已完成的分片结果保留；恢复分析后继续');
+      checkRequestAllowed();
       if (repository.snapshot().settings.model !== settings.model) throw new WorkflowError('CONFLICT', '排队期间已更改模型，尚未发出此请求；请使用当前模型重读资料');
       if (JSON.stringify(locationProfile(repository.snapshot().settings)) !== JSON.stringify(profile)) throw new WorkflowError('CONFLICT', '排队期间个人背景已改变，尚未发出此请求；请核对设置后重试或重读资料');
-      const apiKey = await options.getApiKey(); if (!apiKey) throw new WorkflowError('NO_API_KEY', '请在设置中配置 DeepSeek 密钥后，手动重试本批次');
+      const apiKey = await options.getApiKey();
+      checkRequestAllowed();
+      if (!apiKey) throw new WorkflowError('NO_API_KEY', '请在设置中配置 DeepSeek 密钥后，手动重试本批次');
       const currentSettings = repository.snapshot().settings;
       if (currentSettings.model !== settings.model) throw new WorkflowError('CONFLICT', '云端模型已变化，尚未发出请求；请核对后重读资料');
       if (JSON.stringify(locationProfile(currentSettings)) !== JSON.stringify(profile)) throw new WorkflowError('CONFLICT', '云端个人背景已变化，尚未发出请求；请核对设置后重试或重读资料');
       // Effort changes affect the next paid request, never a saved response or its receipt hash.
-      const requestSettings = { ...settings, reasoningEffort: currentSettings.reasoningEffort };
-      if (!options.canContinue()) throw new WorkflowError('CANCELLED', '分析已暂停，已完成的分片结果保留；恢复分析后继续');
+      const effort = store.config().analysisReasoningEffort;
+      const requestSettings = { ...settings, reasoningEffort: effort === 'inherit' ? currentSettings.reasoningEffort : effort };
       const state = repository.read();
       const staged = stagedCandidates(checkpoint.completed, batch, actualUnits, eligible, warnings, state, planFingerprint, checkpoint.documentGrouping === 1, questionRecipients(checkpoint), checkpoint.noticeFirst === 1);
       const existing = recentCaptureCandidates(staged.candidates, staged.sources, batch, staged.preferred, new Set(checkpoint.context.map(message => message.id)));
-      const details = checkpoint.detailRequests?.find(request => request.key === key);
       const evidence: CaptureDetailEvidence = {};
       if (details) {
         evidence.context = new Map(details.context.map(id => {
@@ -466,6 +478,7 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
       }
       const wire = compactCaptureMessages(batchMessages(eligibleUnits, checkpoint.context, existing, warnings, profile, recipients, staged.sources), details, evidence);
       const messages = wire.messages;
+      checkRequestAllowed();
       store.startAttempt(batch.id, hashInput({ planFingerprint, key, ...(details ? { details } : {}) }));
       paidRequests++;
       try {

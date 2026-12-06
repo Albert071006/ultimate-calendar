@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRepository, type Repository } from '../storage/repository';
-import { createCaptureStore, type CaptureStore } from './store';
+import { createCaptureStore, type CapturedMessageInput, type CaptureStore } from './store';
 import { ANALYSIS_VERSION, analyzeCapture, applyCaptureResult, batchMessages, hashInput, prepareAnalysis } from './analysis';
 import type { ExtractedCandidate } from '../ai/schemas';
 import { locationProfile } from '../ai/prompts';
@@ -12,12 +12,12 @@ import { CLEARED_CAPTURE_TEXT } from '../shared/capture-evidence';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
-function setup(text = '明天18点提交报告') {
+function setup(text = '明天18点提交报告', input: Partial<CapturedMessageInput> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'calendar-capture-ai-')); const path = join(dir, 'planner.sqlite');
   const repository = createRepository(path); const store = createCaptureStore(path);
   cleanups.push(() => { store.close(); repository.close(); rmSync(dir, { recursive: true, force: true }); });
   store.saveConfig({ ...store.config(), enabled: true, accountId: '100', groupIds: ['200'] });
-  const message = store.ingest([{ accountId: '100', groupId: '200', messageId: '1', sentAt: '2026-10-23T12:00:00+08:00', text }]).ids[0]!;
+  const message = store.ingest([{ accountId: '100', groupId: '200', messageId: '1', sentAt: '2026-10-23T12:00:00+08:00', text, ...input }]).ids[0]!;
   const batch = () => { store.sealBatches({ force: true }); return store.claimBatch()!; };
   return { store, repository, message, batch };
 }
@@ -27,6 +27,45 @@ function candidate(sourceId: string): ExtractedCandidate {
 function response(value: unknown) { return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(value) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })); }
 const options = (store: CaptureStore, repository: Repository) => ({ store, repository, getApiKey: async () => 'synthetic', canContinue: () => true });
 describe('capture analysis and durable candidate application', () => {
+  it.each([[undefined, undefined], ['low', 'low'], ['high', 'high'], ['max', 'max']] as const)('uses the capture effort %s independently of global AI settings', async (effort, expected) => {
+    const { store, repository, batch } = setup();
+    repository.saveSettings({ model: 'deepseek-v4-pro', reasoningEffort: 'high' });
+    if (effort) store.saveConfig({ ...store.config(), analysisReasoningEffort: effort });
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body.thinking).toEqual({ type: expected ? 'enabled' : 'disabled' });
+      expect(body.reasoning_effort).toBe(expected);
+      return response({ candidates: [] });
+    });
+    await analyzeCapture({ ...options(store, repository), batch: batch(), fetch: fetcher });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(repository.snapshot().settings.reasoningEffort).toBe('high');
+  });
+
+  it('commits a pure acknowledgement and emoji slice locally without a key, model queue or API usage', async () => {
+    const text = '收到，谢谢！👍', { store, repository, batch, message } = setup(text);
+    store.ingest([{ accountId: '100', groupId: '200', messageId: 'emoji', sentAt: '2026-10-23T12:01:00+08:00', text: '[动画表情] 🤣', segments: [{ type: 'face', data: {} }] }]);
+    const saved = batch(), getApiKey = vi.fn(async () => 'synthetic'), fetcher = vi.fn(async () => response({ candidates: [] }));
+    await analyzeCapture({ ...options(store, repository), batch: saved, getApiKey, fetch: fetcher });
+    expect(getApiKey).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(repository.snapshot()).toMatchObject({ candidates: [], tokenUsage: [] });
+    expect(store.batch(saved.id)).toMatchObject({ status: 'applied', attempts: [], result: { final: true, completed: [{ value: { candidates: [] } }] } });
+    expect(store.message(message)?.text).toBe(text);
+  });
+
+  it.each<{ text: string; input?: Partial<CapturedMessageInput> }>([
+    { text: '9:00' }, { text: '交作业' }, { text: '楼下集合' }, { text: '1/1' },
+    { text: '收到', input: { attachments: [{ kind: 'file', name: '合成通知.txt' }] } },
+    { text: '收到', input: { segments: [{ type: 'at', data: { qq: 'all' } }] } },
+    { text: '收到', input: { segments: [{ type: 'json', data: { data: 'synthetic-card' } }] } },
+  ])('sends notices and original evidence even when the text is short: $text', async ({ text, input }) => {
+    const { store, repository, batch } = setup(text, input);
+    const fetcher = vi.fn(async () => response({ candidates: [] }));
+    await analyzeCapture({ ...options(store, repository), batch: batch(), fetch: fetcher });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it('persists a bounded detail request and resumes it within the next paid-request budget', async () => {
     const { store, repository, batch, message } = setup(); const saved = batch(); let calls = 0;
     await analyzeCapture({ ...options(store, repository), batch: saved, requestBudget: 1, fetch: async () => {
@@ -34,6 +73,7 @@ describe('capture analysis and durable candidate application', () => {
     } });
     expect(calls).toBe(1); expect(store.batch(saved.id)?.status).toBe('pending');
     expect(store.batch(saved.id)?.result).toMatchObject({ completed: [], detailRequests: [{ context: [message], candidates: [] }] });
+    store.saveConfig({ ...store.config(), analysisReasoningEffort: 'high' });
     await analyzeCapture({ ...options(store, repository), batch: store.claimBatch()!, requestBudget: 1, fetch: async (_url, request) => {
       calls++; const input = JSON.parse(JSON.parse(String(request?.body)).messages[1].content[0].text);
       expect(input.detailsExpanded).toBe(true);
@@ -123,6 +163,7 @@ describe('capture analysis and durable candidate application', () => {
   });
   it('refreshes the cloud model before preparing an unpaid batch and uses the latest effort after key sync',async()=>{
     const {store,repository,batch}=setup();let refreshed=0,calls=0;
+    store.saveConfig({ ...store.config(), analysisReasoningEffort: 'inherit' });
     await analyzeCapture({...options(store,repository),batch:batch(),refreshModelSettings:async()=>{refreshed++;repository.saveSettings({...repository.snapshot().settings,model:'deepseek-v4-pro',reasoningEffort:'low'});},getApiKey:async()=>{repository.saveSettings({...repository.snapshot().settings,reasoningEffort:'high'});return 'synthetic';},fetch:async(_url,init)=>{
       calls++;expect(JSON.parse(String(init?.body))).toMatchObject({model:'deepseek-v4-pro',thinking:{type:'enabled'},reasoning_effort:'high',max_tokens:32768});return response({candidates:[]});
     }});expect(refreshed).toBe(1);expect(calls).toBe(1);

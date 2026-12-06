@@ -24,8 +24,11 @@ export function expandCaptureTable(value: unknown): JsonObject[] {
   const columns = table.columns.filter((key): key is string => typeof key === 'string');
   return table.rows.map(row => Object.fromEntries(columns.map((key, index) => [key, Array.isArray(row) ? row[index] : null])));
 }
-function table(values: JsonObject[]) {
-  const columns = [...new Set(values.flatMap(value => Object.keys(value)))];
+const candidateColumns = ['id', 'title', 'action', 'status', 'deadline', 'eventStart', 'eventEnd',
+  'resolvedDates', 'sourceSentAt', 'location', 'revisionOfId', 'benefit', 'benefitKind', 'potentialBenefit', 'conditions'];
+function candidateTable(values: JsonObject[]) {
+  if (!values.length) return { columns: [], rows: [] };
+  const columns = values.some(value => value.originalEvidence !== undefined) ? [...candidateColumns, 'originalEvidence'] : candidateColumns;
   return { columns, rows: values.map(value => columns.map(key => value[key] ?? null)) };
 }
 
@@ -85,10 +88,10 @@ export function compactCaptureMessages(messages: ChatMessage[], details?: Captur
     // more than it saves, and can distort duplicate or eligibility decisions.
     const extra = ['benefit', 'benefitKind', 'potentialBenefit', 'conditions'].filter(key => candidate[key] && candidate[key] !== 'unknown' && (!Array.isArray(candidate[key]) || candidate[key].length));
     return { ...base, ...Object.fromEntries(extra.map(key => [key, candidate[key]])),
-      ...(evidence?.candidates?.has(string(candidate.id)) ? { originalEvidence: evidence.candidates.get(string(candidate.id)) } : {}) };
+      ...(details && requiredCandidates.has(id) && evidence?.candidates?.has(string(candidate.id)) ? { originalEvidence: evidence.candidates.get(string(candidate.id)) } : {}) };
   });
   const packed = { format: 'capture-wire-v1', userProfile: input.userProfile,
-    labels, units: packedUnits, context: packedContext, existingCandidates: table(packedCandidates),
+    existingCandidates: candidateTable(packedCandidates), context: packedContext, labels, units: packedUnits,
     ...(details ? { detailsExpanded: true } : {}) };
   const parts: Exclude<ChatMessage['content'], string> = [{ type: 'text', text: JSON.stringify(packed) }];
   for (let index = 1; index < user.content.length; index++) {

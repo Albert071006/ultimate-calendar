@@ -19,6 +19,8 @@
 .capture-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid #eaf0ec; }
 .capture-switch-row p { margin: 6px 0 0; }
 .capture-switch-row button { flex-shrink: 0; }
+.capture-analysis-options { margin-top: 14px; }
+.capture-page .capture-off-peak { margin-bottom: 6px; }
 .capture-stats { display: grid; grid-template-columns: repeat(3, 1fr); margin: 18px 0; gap: 10px; }
 .capture-stats div { display: flex; flex-direction: column; align-items: center; gap: 5px; background: #f3f7f3; border-radius: 8px; padding: 12px 6px; }
 .capture-stats strong { font-size: 24px; font-weight: 500; color: #347b62; }

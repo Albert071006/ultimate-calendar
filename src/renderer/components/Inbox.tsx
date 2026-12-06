@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useFeedback } from '../hooks/useFeedback';
 import { ChevronLeft, History, Import, Plus } from "lucide-react";
 import type { Candidate, Snapshot } from "../../shared/contracts";
-import { CAPTURE_BATCH_WAIT_SECONDS, type CaptureSnapshot } from "../../shared/capture";
+import type { CaptureSnapshot } from "../../shared/capture";
 import type { HostCapabilities } from "../../shared/client";
 import type { PlannerUI } from "../hooks/usePlanner";
 import { displayInstant } from "../calendar-layout";
@@ -204,7 +204,7 @@ export function Inbox({ snapshot, ui, select, edit, importMessage, openSource, f
       setSelectedId(id);
     }} /></DetailFrame>;
   const waiting = <>
-    {capture && <>QQ 采集{capture.lastReceivedAt ? `上次收到消息 ${arrival(capture.lastReceivedAt, today)}` : "已开启"} · 合批等待 {CAPTURE_BATCH_WAIT_SECONDS} 秒，随后排队分析<br /></>}
+    {capture && <>QQ 采集{capture.lastReceivedAt ? `上次收到消息 ${arrival(capture.lastReceivedAt, today)}` : "已开启"} · 合批等待 {capture.config.batchWaitSeconds} 秒，随后排队分析<br /></>}
     {earliestSnooze && `稍后决定的 ${counts.snoozed} 条，最早${dayWord(earliestSnooze.slice(0, 10), today)} ${earliestSnooze.slice(11, 16)} 回到这里。`}
   </>;
 

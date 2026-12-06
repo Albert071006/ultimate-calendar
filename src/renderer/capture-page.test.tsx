@@ -55,6 +55,31 @@ function fixture(initial?: Partial<CaptureSnapshot>, reference?: NonNullable<Sou
 }
 
 describe('QQ capture page', () => {
+  it.each(['qq', 'wechat'] as const)('saves each cost setting immediately and shows the peak status in %s', async platform => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date('2026-12-07T10:00:00+08:00'));
+    const accountId = platform === 'qq' ? '10001' : 'wechat:synthetic-user';
+    const f = fixture({ config: CaptureConfigSchema.parse({ accountId, groupIds: ['g1'], enabled: true }) }, undefined, undefined, 'local', platform);
+    await act(async () => {});
+    const batchWait = screen.getByLabelText('合批等待时间') as HTMLSelectElement;
+    const effort = screen.getByLabelText('群分析思考强度') as HTMLSelectElement;
+    const offPeak = screen.getByRole('checkbox', { name: '仅在空闲半价时段自动分析' }) as HTMLInputElement;
+    expect(batchWait.value).toBe('300'); expect(effort.value).toBe('none'); expect(offPeak.checked).toBe(false);
+    await act(async () => { fireEvent.change(batchWait, { target: { value: '180' } }); });
+    expect(screen.getByText('合批等待时间已保存。')).toBeTruthy();
+    await act(async () => { fireEvent.change(effort, { target: { value: 'inherit' } }); });
+    expect(screen.getByText('群分析思考强度已保存。')).toBeTruthy();
+    await act(async () => { fireEvent.click(offPeak); });
+    expect(screen.getByText('自动分析时段已保存。')).toBeTruthy();
+    expect(screen.getByText('当前为高峰时段，自动分析将在空闲时段恢复。')).toBeTruthy();
+    expect(f.config).toHaveBeenCalledTimes(3);
+    expect(f.config).toHaveBeenLastCalledWith(expect.objectContaining({ accountId, batchWaitSeconds: 180, analysisReasoningEffort: 'inherit', offPeakOnly: true }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '立即分析' })); });
+    expect(f.action).toHaveBeenCalledWith({ action: 'analyze' });
+    vi.setSystemTime(new Date('2026-12-07T12:00:00+08:00'));
+    f.emit({});
+    expect(screen.queryByText('当前为高峰时段，自动分析将在空闲时段恢复。')).toBeNull();
+  });
+
   it('shows automatic key synchronization and allows cancelling credential recovery without stopping collection', async () => {
     const f = fixture({ config: CaptureConfigSchema.parse({ accountId: '10001', groupIds: ['g1'], enabled: true, analysisEnabled: false }),
       stats: { messages: 9, attachments: 0, attachmentBytes: 0, pendingMessages: 7, batches: 2, pendingBatches: 0, uncertainBatches: 0, failedAttachments: 0 },

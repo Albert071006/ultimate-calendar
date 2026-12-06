@@ -219,7 +219,7 @@ function LocalSettings({
           <label>思考强度<select value={reasoningEffort} disabled={!supportsReasoningEffort(model)} onChange={e => setReasoningEffort(e.target.value as ReasoningEffort)}>
             {reasoningOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select></label>
-          <p className="fine-print">{supportsReasoningEffort(model) ? '思考强度越高，通常耗时和用量越多。保存后用于生活助手、资料提炼和课表识别；云端模式也同步到本机群采集。' : '当前手填模型未确认支持强度调节，保持原来的非思考请求方式。'}</p>
+          <p className="fine-print">{supportsReasoningEffort(model) ? '思考强度越高，通常耗时和用量越多。保存后用于生活助手、资料提炼和课表识别。群采集可在采集页单独关闭思考以节省用量。' : '当前手填模型未确认支持强度调节，保持原来的非思考请求方式。'}</p>
           {modelInfo && <p className="hint">上下文：{modelInfo.contextWindow?.toLocaleString() ?? '接口未提供'} · 最大输出：{modelInfo.maxOutputTokens?.toLocaleString() ?? '接口未提供'}
             {modelInfo.inputModalities?.length ? ` · 输入：${modelInfo.inputModalities.map(value => ({ text: '文本', image: '图片' }[value] ?? value)).join('、')}` : ''}</p>}
           <AccountResourceStatus resource={account.state?.models} label="模型列表" staleAfter={6 * 3_600_000} readFailed={!!account.error} />

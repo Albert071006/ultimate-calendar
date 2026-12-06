@@ -18,11 +18,13 @@ function fixture() {
   const messages: ChatMessage[] = [{ role: 'system', content: '当前允许来源只取 allowedSourceIds。合成规则。' }, { role: 'user', content: [{ type: 'text', text: JSON.stringify(input) }] }];
   return { unit, existing, input, messages };
 }
-function body(messages: ChatMessage[]) {
+function bodyText(messages: ChatMessage[]) {
   const content = messages[1]!.content;
   if (typeof content === 'string' || content[0]?.type !== 'text') throw Error('No wire body');
-  return JSON.parse(content[0].text);
+  return content[0].text;
 }
+const body = (messages: ChatMessage[]) => JSON.parse(bodyText(messages));
+const setInput = (f: ReturnType<typeof fixture>) => { f.messages[1]!.content = [{ type: 'text', text: JSON.stringify(f.input) }]; };
 
 describe('capture lossless wire packing', () => {
   it('keeps full evidence, identity, dates and conditions while eliminating long IDs and duplicate body', () => {
@@ -32,11 +34,37 @@ describe('capture lossless wire packing', () => {
     expect(sent.context).toHaveLength(2);
     expect(sent.context[0]).toMatchObject({ id: 'm2', sentAt: '2026-11-04T12:00:00+08:00', sameTextAs: 'u1', recipient: { audience: 'others' } });
     expect(sent.context[1].attachments).toEqual(f.input.context[2]!.attachments);
-    const { revisionOfId: _revision, potentialBenefit: _potential, ...expected } = f.existing;
-    expect(expandCaptureTable(sent.existingCandidates)[0]).toEqual({ ...expected, id: 'c1' });
+    expect(expandCaptureTable(sent.existingCandidates)[0]).toEqual({ ...f.existing, id: 'c1', potentialBenefit: null });
     expect(JSON.stringify(packed.messages)).not.toContain(f.unit.id);
     expect(JSON.stringify(packed.messages)).not.toContain(f.existing.id);
     expect(sent.userProfile).toEqual(f.input.userProfile);
+  });
+
+  it('keeps the bytes through existingCandidates stable across new messages and labels', () => {
+    const first = fixture(), second = fixture();
+    Object.assign(second.input.units[0]!, { id: 'new-source', messageId: 'new-message', text: '另一份通知', label: '另一位成员' });
+    setInput(second);
+    const firstWire = compactCaptureMessages(first.messages).messages, secondWire = compactCaptureMessages(second.messages).messages;
+    const prefix = (messages: ChatMessage[]) => bodyText(messages).split(',"context":')[0];
+    expect(Object.keys(body(firstWire))).toEqual(['format', 'userProfile', 'existingCandidates', 'context', 'labels', 'units']);
+    expect(prefix(secondWire)).toBe(prefix(firstWire));
+    expect(bodyText(secondWire)).not.toBe(bodyText(firstWire));
+  });
+
+  it('appends new candidate rows without changing the column header or any earlier row bytes', () => {
+    const f = fixture();
+    f.input.existingCandidates.length = 0; setInput(f);
+    expect(body(compactCaptureMessages(f.messages).messages).existingCandidates).toEqual({ columns: [], rows: [] });
+    f.input.existingCandidates.push({ ...f.existing, conditions: [], benefit: '', benefitKind: 'unknown', potentialBenefit: '' });
+    setInput(f);
+    const old = bodyText(compactCaptureMessages(f.messages).messages);
+    f.input.existingCandidates.push({ ...f.existing, id: 'new-candidate', potentialBenefit: '可能取得合成资料' });
+    setInput(f);
+    const appended = bodyText(compactCaptureMessages(f.messages).messages);
+    expect(appended.startsWith(old.split(']},"context":')[0]! + ',')).toBe(true);
+    const table = JSON.parse(appended).existingCandidates;
+    expect(table.columns).toEqual(JSON.parse(old).existingCandidates.columns);
+    expect(expandCaptureTable(table)[1]).toMatchObject({ id: 'c2', benefit: f.existing.benefit, conditions: f.existing.conditions });
   });
 
   it('maps response aliases into durable IDs and never allows context/candidate IDs as current sources', () => {
@@ -60,6 +88,10 @@ describe('capture lossless wire packing', () => {
       context: new Map([['synthetic-prior-day', { text: '完整的旧通知正文' }]]),
       candidates: new Map([[f.existing.id, [{ text: '旧事项的原始证据', sentAt: at }]]]),
     });
+    const baseBody = body(wire.messages), expandedBody = body(expanded.messages);
+    expect(Object.keys(expandedBody)).toEqual([...Object.keys(baseBody), 'detailsExpanded']);
+    expect(expandedBody.existingCandidates.columns).toEqual([...baseBody.existingCandidates.columns, 'originalEvidence']);
+    expect(expandedBody.detailsExpanded).toBe(true);
     expect(body(expanded.messages).context[0]).toMatchObject({ id: 'm2', text: '完整的旧通知正文' });
     expect(expandCaptureTable(body(expanded.messages).existingCandidates)[0]!.originalEvidence).toEqual([{ text: '旧事项的原始证据', sentAt: at }]);
     expect(expanded.decode({ candidates: [{ sourceIds: ['c1'] }] })).toEqual({ candidates: [{ sourceIds: ['invalid-wire-id:c1'] }] });

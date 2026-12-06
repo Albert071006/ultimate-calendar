@@ -30,7 +30,7 @@ export function recentCaptureCandidates(candidates: Candidate[], sources: Source
   // its target ID merely because unrelated pending cards fill the bounded list.
   const inContext = (candidate: Candidate) => candidate.sourceIds.some(id => contextMessageIds.has(byId.get(id)?.captureRef?.messageId ?? ''));
   const priority = { pending: 0, accepted: 1, ignored: 2 };
-  const scoped = candidatesInCaptureScope(candidates, sources, scope).sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)) || Number(inContext(b)) - Number(inContext(a)) || priority[a.status] - priority[b.status] || latest(b) - latest(a) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const scoped = candidatesInCaptureScope(candidates, sources, scope).sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)) || Number(inContext(b)) - Number(inContext(a)) || priority[a.status] - priority[b.status] || latest(b) - latest(a) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id));
   const selected: Candidate[] = []; let budget = 40_000;
   for (const candidate of scoped) {
     const size = JSON.stringify(captureCandidateContext(candidate, sources)).length;
@@ -38,5 +38,5 @@ export function recentCaptureCandidates(candidates: Candidate[], sources: Source
     selected.push(candidate); budget -= size;
     if (selected.length >= 30) break;
   }
-  return selected;
+  return selected.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id.localeCompare(b.id));
 }

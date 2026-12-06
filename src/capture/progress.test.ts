@@ -168,6 +168,7 @@ describe('QQ durable paid responses and incremental progress', () => {
     } })).rejects.toThrow('synthetic checkpoint promotion failure');
     expect(hasPersistedPaidResponse).toBe(true); expect(savedResponse(f).pendingResponse?.value).toEqual({ ...(paid as object), candidates: (paid as { candidates: ExtractedCandidate[] }).candidates.map(value => ({ ...value, sourceIds: value.sourceIds.map(id => prepareAnalysis(f.store, f.batch).units[Number(id.slice(1)) - 1]!.id) })) });
     spy.mockRestore(); f.reopen();
+    f.store.saveConfig({ ...f.store.config(), analysisReasoningEffort: 'max', offPeakOnly: true });
     await analyzeCapture({ ...options(f), batch: f.claimRetry(), fetch: async () => { calls++; return response({ candidates: [] }); } });
     const snapshot = f.repository.snapshot();
     expect(calls).toBe(1); expect(snapshot.tokenUsage).toHaveLength(1);

@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { IdSchema, InstantSchema } from '../shared/contracts';
 import {
-  AttachmentStatusSchema, CAPTURE_BATCH_WAIT_SECONDS, CaptureBatchPageSchema, CaptureCleanupRequestSchema, CaptureConfigSchema,
+  AttachmentStatusSchema, CaptureBatchPageSchema, CaptureCleanupRequestSchema, CaptureConfigSchema,
   CaptureMessagePageSchema, CapturePageRequestSchema, CaptureStatsSchema, GroupCoverageSchema,
   type AttachmentSummary, type CaptureBatchView, type CaptureCleanupRequest, type CaptureConfig,
   type CaptureMessageView, type CapturePageRequest, type GroupCoverage,
@@ -15,7 +15,7 @@ import { nowInstant } from '../domain/time';
 import { openDatabase } from '../storage/database';
 import { planAttachmentRetention, applyAttachmentRetention, type AttachmentRetentionPolicy } from './retention';
 import { cleanStoredEvidence, deletedCaptureEvidence } from './evidence-cleanup';
-import { checkpointExcludedMessage, recipientContext, recoversWeChatMentions } from './recipients';
+import { checkpointExcludedMessage, isAddressedElsewhere, recipientContext, recoversWeChatMentions } from './recipients';
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const WECHAT_ATTACHMENT_RETRY_MS = 3 * 24 * 60 * 60_000;
@@ -501,7 +501,7 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
             const values = rows.map(row => parsePayload(row, StoredMessageSchema)!);
             if (!values.length) break;
             const oldest = values[0]!;
-            if (!options.force && Date.parse(at) - Date.parse(oldest.importedAt) < CAPTURE_BATCH_WAIT_SECONDS * 1000) break;
+            if (!options.force && values.length < max && Date.parse(at) - Date.parse(oldest.importedAt) < active.batchWaitSeconds * 1000) break;
             const id = `qqb:${randomUUID()}`;
             const value: CaptureBatch = { id, operationId: `qq-apply:${id}`, accountId: active.accountId, groupId,
               status: 'pending', origin, createdAt: at, updatedAt: at, messageIds: values.map(item => item.id), attempts: [], error: null, result: null, inputFingerprint: null };
@@ -535,16 +535,20 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
       const items = db.prepare(`SELECT payload FROM capture_batches ${where} ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?`).all(...args, query.limit, query.offset).map(row => viewBatch(parsePayload(row, BatchSchema)!));
       return CaptureBatchPageSchema.parse({ items, total, offset: query.offset, limit: query.limit });
     },
-    claimBatch(at = nowInstant()): CaptureBatch | null {
+    claimBatch(at = nowInstant(), options: { resultReadyOnly?: boolean; batchId?: string; createdThrough?: string } = {}): CaptureBatch | null {
       InstantSchema.parse(at);
       return transaction(() => {
         const active = config(); if (!active.analysisEnabled || !active.accountId || !active.groupIds.length) return null;
         const turn = Number(db.prepare('SELECT payload FROM capture_meta WHERE id=?').get(metaKey('priorityTurn'))?.['payload'] ?? 0);
         const preferred = turn % 4 === 3 ? 'history' : 'live';
+        const conditions = [options.resultReadyOnly ? "status='result-ready'" : "status IN ('pending','result-ready')"];
+        const args = [active.accountId, ...active.groupIds];
+        if (options.batchId !== undefined) { conditions.push('id=?'); args.push(options.batchId); }
+        if (options.createdThrough !== undefined) { conditions.push('julianday(created_at)<=julianday(?)'); args.push(options.createdThrough); }
         const value = parsePayload(db.prepare(`SELECT payload FROM capture_batches WHERE account_id=? AND group_id IN (${active.groupIds.map(() => '?').join(',')})
-          AND status IN ('pending','result-ready') ORDER BY CASE WHEN status='result-ready' THEN 0 ELSE 1 END,
+          AND ${conditions.join(' AND ')} ORDER BY CASE WHEN status='result-ready' THEN 0 ELSE 1 END,
           CASE WHEN coalesce(json_extract(payload,'$.origin'),'live')=? THEN 0 ELSE 1 END,
-          julianday(json_extract(payload,'$.updatedAt')),created_at,rowid LIMIT 1`).get(active.accountId, ...active.groupIds, preferred), BatchSchema);
+          julianday(json_extract(payload,'$.updatedAt')),created_at,rowid LIMIT 1`).get(...args, preferred), BatchSchema);
         if (!value) return null;
         if (value.status === 'pending') {
           value.status = 'preparing'; value.updatedAt = at; saveBatch(value);
@@ -709,6 +713,28 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
       db.prepare('INSERT INTO capture_coverage(account_id,group_id,payload) VALUES(?,?,?) ON CONFLICT(account_id,group_id) DO UPDATE SET payload=excluded.payload').run(parsed.accountId, parsed.groupId, json(parsed)); return parsed;
     },
     attachment, attachments, chunks,
+    pendingAttachmentReads(online: boolean, retryWechatMedia: boolean) {
+      const active = config(); if (!active.accountId || !active.groupIds.length) return [];
+      const cutoff = new Date(Date.now() - WECHAT_ATTACHMENT_RETRY_MS).toISOString();
+      const rows = db.prepare(`SELECT m.payload, a.payload AS attachment FROM capture_attachments a
+        JOIN capture_messages m ON m.id=a.message_id
+        LEFT JOIN capture_batch_messages bm ON bm.message_id=m.id LEFT JOIN capture_batches b ON b.id=bm.batch_id
+        WHERE m.account_id=? AND m.group_id IN (${active.groupIds.map(() => '?').join(',')}) AND m.deleted=0
+        AND (b.id IS NULL OR (b.status='pending' AND json_extract(b.payload,'$.result') IS NULL))
+        AND (? OR a.hash IS NOT NULL)
+        AND (json_extract(a.payload,'$.status')='pending' OR (? AND json_extract(a.payload,'$.status')='failed' AND json_extract(a.payload,'$.retryable')=1))
+        AND (? OR NOT (coalesce(json_extract(a.payload,'$.retryable'),0)=1 AND a.hash IS NULL AND julianday(m.sent_at)<julianday(?)))
+        ORDER BY json_extract(a.payload,'$.status')='pending' DESC, julianday(m.imported_at),a.rowid`)
+        .iterate(active.accountId, ...active.groupIds, Number(online), Number(platform === 'wechat' && retryWechatMedia), Number(platform !== 'wechat'), cutoff);
+      const pending: { message: StoredCaptureMessage; attachment: StoredCaptureAttachment }[] = [];
+      for (const row of rows) {
+        const message = parsePayload(row, StoredMessageSchema)!;
+        if (isAddressedElsewhere(message)) continue;
+        pending.push({ message, attachment: StoredAttachmentSchema.parse(JSON.parse(String(row.attachment))) });
+        if (pending.length === 20) break;
+      }
+      return pending;
+    },
     listChunks(attachmentId: string, options: { offset?: number; limit?: number } = {}) {
       IdSchema.parse(attachmentId);
       const offset = z.number().int().min(0).max(10_000_000).parse(options.offset ?? 0);
