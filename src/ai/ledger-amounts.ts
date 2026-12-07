@@ -248,8 +248,8 @@ function mismatch(source: Amount[], rows: Proposed[]): string {
 
 // Prefer an explicit title or account that identifies the particular clause,
 // then match distinct occurrences (including equal amounts in different rows).
-function matchAmounts(amounts: Amount[], rows: Proposed[]): boolean {
-  if (amounts.length !== rows.length) return false;
+function matchAmounts(amounts: Amount[], rows: Proposed[], allowSubset = false): boolean {
+  if (amounts.length > rows.length || (!allowSubset && amounts.length !== rows.length)) return false;
   const titleScore = (text: string, row: Proposed) => (row.title && text.includes(row.title.normalize('NFKC')) ? 4 : 0) +
     (row.itemText && text.includes(row.itemText) ? 2 : 0);
   const accountScore = (text: string, row: Proposed) => Number(row.labels.some(label => text.includes(label)));
@@ -387,6 +387,24 @@ export function ledgerAmountQuestion(request: CommandRequest, changes: Changes, 
   if (rows.length === 1) {
     const newEntries = changes.flatMap(change => change.type === 'putEntry' && change.expectedVersion === null ? [change.entry] : []);
     const entry = newEntries.length === 1 ? newEntries[0] : undefined;
+    const earlier = evidence.at(-2);
+    // In an unfinished receipt, “把打印4.5也算上，三笔全额冲减” names an
+    // original expense to add. Its price does not replace the actual receipt.
+    if (entry && ['refund', 'reimbursement'].includes(entry.kind) && source === latest && !source.edit &&
+        question?.outcome?.domain === 'ledger' && /也(?:一起)?算上/.test(source.text) && /(?:全额|全部)冲减/.test(source.text) &&
+        earlier?.amounts.length === 1 && /报销|退款|退了|退回|退到/.test(earlier.text)) {
+      if (earlier.amounts[0]!.cents !== entry.amountCents) return mismatch(earlier.amounts, rows);
+      const originals = new Map(snapshot.entries.map(item => [item.id, item]));
+      const ids = new Set(entry.adjustments.flatMap(item => item.targetEntryIds));
+      const partRows = entry.adjustments.flatMap(item => {
+        const original = originals.get(item.targetEntryIds[0]!);
+        return original?.kind === 'expense' && !original.voided && item.targetEntryIds.length === 1
+          ? [{ cents: item.amountCents, title: original.title, labels: [original.category] }] : [];
+      });
+      if (partRows.length > amounts.length && partRows.length === ids.size && partRows.length === entry.adjustments.length &&
+          partRows.reduce((sum, item) => sum + item.cents, 0) === entry.amountCents && matchAmounts(amounts, partRows, true)) return;
+      return '请核对补充的原消费及分项金额，逐笔冲减合计应等于实际到账' + money(entry.amountCents) + '。';
+    }
     if (entry && source.amounts.length > 1 && (entry.adjustments.length > 1 || entry.cashflows.length > 1)) {
       const partRows = entry.adjustments.length > 1 ? entry.adjustments.map(adjustment => {
         const originals = snapshot.entries.filter(item => adjustment.targetEntryIds.includes(item.id));

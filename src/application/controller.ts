@@ -24,9 +24,10 @@ import { LedgerIntentSchema, LedgerCommandProposalSchema, LedgerDuplicateMatches
 import { confirmedLedgerDuplicate, duplicateReviewLines } from './ledger-duplicate-review';
 import { ledgerLoans } from '../shared/ledger-loans';
 import { validateLedgerQueryAccount, validateLedgerQueryAccountExists } from '../ai/ledger-accounts';
-import { ledgerChanges, ledgerContext, ledgerItemPrices, ledgerMessages, ledgerQueryReply, ledgerSavedReply } from '../ai/ledger';
+import { ledgerChanges, ledgerContext, ledgerItemPrices, ledgerMessages, ledgerQueryReply, ledgerSavedReply, ledgerWriteClarificationQuestion } from '../ai/ledger';
 import { ledgerToday } from '../shared/ledger';
 import { normalizeLedgerQueryScope, resolveLedgerQueryChoice } from '../ai/ledger-query';
+import { isExplicitLedgerWrite } from '../ai/ledger-write-guard';
 import { LedgerReimbursementClarification } from '../ai/ledger-reimbursements';
 import { ledgerAmountQuestion } from '../ai/ledger-amounts';
 import { ledgerCashflowQuestion } from '../ai/ledger-cashflow-evidence';
@@ -210,7 +211,10 @@ export function createController(options: ControllerOptions) {
         if (intent.kind === 'ledger') {
           const ledger = options.ledger;
           if (!ledger) throw new WorkflowError('VALIDATION', '账本服务尚未连接，请重新打开应用');
-          ledger.ensureMonthlyAllowance();
+          const guardWrite = !selectedQuery && isExplicitLedgerWrite(request);
+          // Leave allowance generation to the normal read/scheduler paths when
+          // this command may have to stop with a strictly read-only lookup.
+          if (!guardWrite) ledger.ensureMonthlyAllowance();
           const currentMonth = ledgerToday(new Date(now())).slice(0,7);
           const defaultQueryMonth = request.domain === 'ledger' ? request.ledgerView?.month ?? currentMonth : currentMonth;
           const snapshot = ledger.snapshot(defaultQueryMonth);
@@ -247,10 +251,12 @@ export function createController(options: ControllerOptions) {
           // Resolve the visible ledger range once, so a retried query stays on the
           // same month. Calendar selection never changes a transaction's date.
           if (proposal.intent.kind === 'query') {
-            proposal.intent.query = prepareQuery(proposal.intent.query, proposal.intent.detail, !!selectedQuery);
-            if (proposal.intent.query.entryIds?.some(entryId => !snapshot.entries.some(entry => entry.id === entryId && !entry.voided))) {
+            const query = prepareQuery(proposal.intent.query, proposal.intent.detail, !!selectedQuery);
+            if (guardWrite) {
+              proposal.intent = { kind: 'clarification', question: ledgerWriteClarificationQuestion(query, ledger.query(query)) };
+            } else if (query.entryIds?.some(entryId => !snapshot.entries.some(entry => entry.id === entryId && !entry.voided))) {
               proposal.intent = { kind: 'clarification', question: '所选账目中有记录已移除或不存在，未扩大查询范围。请重新确认要统计的账目。' };
-            }
+            } else proposal.intent.query = query;
           }
           if (proposal.intent.kind === 'clarification' && proposal.intent.queryChoices) {
             proposal.intent.queryChoices = proposal.intent.queryChoices.map(choice => ({ ...choice, query: prepareQuery(choice.query, choice.detail, true) }));

@@ -6,6 +6,8 @@ import { createController } from './controller';
 import { WorkflowError } from '../ai/deepseek';
 import { DEFAULT_LEDGER_RULES, LedgerEntryDraftSchema, LedgerEntrySchema, type LedgerEntry } from '../shared/ledger';
 import { MutationRequestSchema, type CommandRequest } from '../shared/contracts';
+import { ledgerEvidenceHistory } from '../shared/command-attachments';
+import { pendingClarificationHistory } from '../shared/command-continuation';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +37,98 @@ describe('main assistant local ledger commands',()=>{
     return { type: 'createEntry', key, values: { kind: 'reimbursement', title: '合成差旅报销', category: '费用报销',
       date: '2026-10-23', month: '2026-10', amountCents: cents, personalCents: 0, incomeCents: 0, cashflows: [{ accountId, deltaCents: cents }] } };
   }
+  it('clarifies a mistaken reimbursement query and saves one receipt after adding a cross-category expense', async () => {
+    const { controller, ledger, intents, payloads } = setup([route, { kind: 'query', query: { search: '合成社团' }, detail: 'summary' }]);
+    const entries = [
+      { id: 'synthetic-club-materials', title: '合成社团', category: '活动材料', cents: 1550 },
+      { id: 'synthetic-club-postage', title: '合成社团', category: '活动材料', cents: 780 },
+      { id: 'synthetic-print', title: '打印', category: '学习', cents: 450 },
+    ];
+    importSynthetic(ledger, entries.map(({ id, title, category, cents }) => syntheticEntry(id, {
+      title, category, date: '2026-10-23', amountCents: cents, personalCents: cents, cashflows: [{ accountId: 'alipay', deltaCents: -cents }],
+    })));
+    const before = ledger.snapshot();
+    const write = vi.spyOn(ledger, 'mutate');
+    const query = vi.spyOn(ledger, 'query');
+    const initial = { operationId: 'synthetic-reimbursement-query', text: '合成社团报销27.8到微信' };
+    const first = await controller.command(initial);
+    expect(first).toMatchObject({ ok: true, data: { conversationState: { domain: 'ledger', phase: 'clarification' } } });
+    if (!first.ok) throw Error('Expected a clarification');
+    expect(first.data.reply).toMatch(/^本次账目尚未保存。/);
+    expect(first.data.reply).toContain('关键词「合成社团」');
+    expect(first.data.reply).toContain('找到 2 笔匹配账目');
+    for (const amount of ['¥15.50', '¥7.80']) expect(first.data.reply).toContain(amount);
+    expect(first.data.reply).toContain('只记实际到账');
+    expect(query).toHaveBeenCalledExactlyOnceWith({ month: '2026-10', search: '合成社团', searchFields: ['title', 'note', 'counterparty'] });
+    expect(await controller.command(initial)).toEqual(first);
+    expect(write).not.toHaveBeenCalled();
+    expect(ledger.snapshot()).toEqual(before);
+
+    const history: NonNullable<CommandRequest['history']> = [
+      { role: 'user', text: initial.text }, { role: 'assistant', text: first.data.reply, outcome: first.data.conversationState },
+    ];
+    const next: CommandRequest = { operationId: 'synthetic-reimbursement-supplement', text: '把今天打印4.5也算上，三笔全额冲减', history };
+    expect(pendingClarificationHistory(next)).toEqual(history);
+    expect(ledgerEvidenceHistory(next)).toEqual(history);
+    const ids = entries.map(entry => entry.id);
+    const proposal = (cents: number, accountId: string) => {
+      const receipt = receiptProposal(cents, accountId);
+      return { kind: 'mutate', changes: [{ ...receipt, values: { ...receipt.values,
+        title: '合成社团报销', adjustments: [{ targetEntryIds: ids, amountCents: 2780 }],
+      } }] };
+    };
+    // The added item's price cannot replace the receipt total or authorize a different wallet.
+    const rejectedDrafts = [
+      { draft: proposal(2880, 'wechat'), expected: '¥27.80', text: next.text },
+      { draft: proposal(2780, 'alipay'), expected: '微信', text: next.text },
+      { draft: proposal(2780, 'wechat'), expected: '分项金额', text: '把今天打印4.6也算上，三笔全额冲减' },
+    ];
+    for (const [index, { draft, expected, text }] of rejectedDrafts.entries()) {
+      intents.push(route, draft);
+      const rejected = await controller.command({ ...next, text, operationId: `synthetic-reimbursement-rejected-${index}` });
+      expect(rejected).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' },
+        reply: expect.stringContaining(expected) } });
+      expect(write).not.toHaveBeenCalled();
+      expect(ledger.snapshot()).toEqual(before);
+    }
+
+    intents.push(route, proposal(2780, 'wechat'));
+    const saved = await controller.command(next);
+    expect(saved).toMatchObject({ ok: true, data: { conversationState: { domain: 'ledger', phase: 'saved' }, reply: expect.stringContaining('¥27.80') } });
+    expect(JSON.stringify(payloads.at(-2)?.messages)).toContain(initial.text);
+    expect(JSON.stringify(payloads.at(-1)?.messages)).toContain(initial.text);
+    expect(write).toHaveBeenCalledTimes(1);
+    const after = ledger.snapshot();
+    expect(after.entries.filter(entry => entry.kind === 'expense')).toEqual(before.entries);
+    expect(after.entries.filter(entry => entry.kind === 'reimbursement')).toEqual([expect.objectContaining({
+      amountCents: 2780, incomeCents: 0, cashflows: [{ accountId: 'wechat', deltaCents: 2780 }],
+      adjustments: entries.map(({ id, cents }) => expect.objectContaining({ targetEntryIds: [id], amountCents: cents })),
+    })]);
+    expect(after.summary.personalCents).toBe(0);
+  });
+
+  it('reports an empty reimbursement search and keeps an explicit read-only query terminal', async () => {
+    const lookup = { kind: 'query', query: { search: '合成项目' }, detail: 'entries' };
+    const { controller, ledger } = setup([route, lookup, route, lookup]);
+    const before = ledger.snapshot();
+    const first = await controller.command({ operationId: 'synthetic-empty-reimbursement', text: '合成项目退款20元到微信' });
+    expect(first).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' },
+      reply: expect.stringMatching(/^本次账目尚未保存。[\s\S]*未找到对应原消费/) } });
+    const read = await controller.command({ operationId: 'synthetic-explicit-read', text: '看看合成项目20元退款明细' });
+    expect(read).toMatchObject({ ok: true, data: { conversationState: { phase: 'query' }, reply: expect.stringContaining('匹配 0 笔') } });
+    expect(ledger.snapshot()).toEqual(before);
+  });
+  it('keeps a guarded query read-only even while an automatic allowance is due', async () => {
+    const { controller, ledger } = setup([route, { kind: 'query', query: {}, detail: 'entries' }]);
+    ledger.mutate({ operationId: 'synthetic-guarded-allowance', expectedRevision: 0, changes: [{ type: 'updateRules',
+      rules: { ...ledger.snapshot().rules, monthlyAllowance: { enabled: true, amountCents: 5000, accountId: null, startMonth: '2026-10' } },
+      note: '合成生活费规则',
+    }] });
+    const before = ledger.snapshot();
+    const result = await controller.command({ operationId: 'synthetic-allowance-query-guard', text: '合成项目报销20元到微信' });
+    expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
+    expect(ledger.snapshot()).toEqual(before);
+  });
   it.each([
     { text: '合成差旅报销1000到支付宝', history: [], changes: [receiptProposal(10000)], routed: true },
     { text: '到支付宝', history: [
