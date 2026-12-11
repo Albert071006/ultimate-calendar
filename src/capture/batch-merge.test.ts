@@ -86,20 +86,13 @@ describe('QQ batch event evidence and incremental candidate application', () => 
     const batch = f.seal(); let calls = 0;
     await analyzeCapture({ ...options(f), batch, fetch: async (_url, request) => {
       calls++; const sent = input(request);
-      expect(sent.units).toHaveLength(1);
-      if (calls === 1) {
-        const text = sent.units[0]!;
-        expect(text).toMatchObject({ messageId: 'm1', attachmentId: null });
-        return response([extracted(text.id, text.text, { title: '遵守电动车及宿舍消防安全规定', action: '遵守通知中的消防安全规定' })]);
-      }
-      const image = sent.units[0]!;
-      expect(image.messageId).toBe('m1'); expect(image.attachmentId).not.toBeNull();
-      expect(sent.existingCandidates[0]!.id).toBe('c1');
-      return response([extracted(image.id, '禁止电动车进入宿舍充电', { title: '遵守电动车及宿舍消防安全规定', action: '禁止电动车进入宿舍充电',
-        relation: { kind: 'supplement', candidateId: sent.existingCandidates[0]!.id } })]);
+      expect(sent.units).toMatchObject([{ messageId: 'm1', attachmentId: 'a1' }, { messageId: 'm2', attachmentId: null }]);
+      const [image, text] = sent.units;
+      return response([extracted(text!.id, text!.text, { title: '遵守电动车及宿舍消防安全规定', action: '禁止电动车进入宿舍充电',
+        supportingSources: [{ sourceId: image!.id, quote: '禁止电动车进入宿舍充电' }] })]);
     } });
     const snapshot = f.repository.snapshot();
-    expect(calls).toBe(2);
+    expect(calls).toBe(1);
     expect(snapshot.candidates).toHaveLength(1);
     expect(snapshot.candidates[0]!.sourceIds).toHaveLength(2);
     expect(new Set(snapshot.sources.map(source => source.captureRef?.messageId))).toEqual(new Set([imageMessage, textMessage]));

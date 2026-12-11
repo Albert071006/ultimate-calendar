@@ -105,7 +105,7 @@ describe('shared cards in fresh analysis and immutable paid checkpoints', () => 
 
   it('hydrates an old paid response with the old text and fingerprint, without a new key or request', async () => {
     const f = fixture(), current = f.current({ text: '请大家填写本人可用时间', segments: [card] });
-    const prepared = prepareAnalysis(f.store, current.batch, { sharedCards: false });
+    const prepared = prepareAnalysis(f.store, current.batch, { sharedCards: false, inlineImages: false });
     const units = prepared.units.map(({ text, imageDataUrl, ...unit }) => ({ ...unit, textHash: hashInput(text), imageHash: imageDataUrl ? hashInput(imageDataUrl) : null }));
     const planFingerprint = hashInput({ version: ANALYSIS_VERSION, model: f.repository.snapshot().settings.model,
       attachmentDedupe: 1, documentGrouping: 1, passiveQuestionFilter: 1, noticeFirst: 1, attachmentContext: 1,
