@@ -97,6 +97,8 @@ export async function startNativeRemote(config: NativeRemoteConfig, directory: s
               const { sourceId } = LocalSourceEvidenceRequestSchema.parse(value), source = sourceCache.read(sourceId);
               if (source) return { ok: true, data: { sourceId, match: 'legacy-id', sources: [source] } };
             }
+            const desktopResult = await shell.handle(method, value);
+            if (desktopResult) return desktopResult;
             if ((COLLECTOR_CONTROL_METHODS as readonly string[]).includes(method)) {
               if (!collector) return failure('VALIDATION', '这台电脑尚未连接本机采集资料目录');
               const result = await collector.invoke(method as CollectorControlMethod, value);
@@ -104,7 +106,7 @@ export async function startNativeRemote(config: NativeRemoteConfig, directory: s
               if (result.ok && method === 'wechatCaptureSnapshot') window.webContents.send('planner:wechat-capture-changed', result.data);
               return result;
             }
-            const localResult = await shell.handle(method) ?? await files.handle(method, value);
+            const localResult = await files.handle(method, value);
             if (localResult) { if (localResult.ok && method === 'restore') changed(); return localResult; }
             if (method === 'backupStatus') {
               const status = await client.status() as { backup?: unknown };

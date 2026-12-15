@@ -1,3 +1,4 @@
+import { providerMethods } from '../shared/ai-provider';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, parse, resolve } from 'node:path';
@@ -10,7 +11,7 @@ import type { AsyncEncryption } from './key-store';
 import { requests, responses } from './protocol';
 import { CaptureSnapshotSchema } from '../shared/capture';
 
-export const COLLECTOR_CONTROL_METHODS = ['wechatCaptureSnapshot', 'wechatCaptureConfigure', 'wechatCaptureConnect', 'wechatCaptureGroups', 'wechatCaptureMessages', 'wechatCaptureBatches', 'wechatCaptureAction', 'wechatCaptureChunks', 'wechatCaptureCleanup', 'captureSnapshot', 'captureConfigure', 'captureConnect', 'captureGroups', 'captureMessages', 'captureBatches', 'captureAction', 'captureChunks', 'captureCleanup', 'captureSetApiKey', 'captureRefreshApiKey', 'localSourceEvidence', 'sourceAttachments', 'sourceAttachmentOpen', 'spaceSnapshot', 'spaceConfigure', 'spaceCleanup'] as const;
+export const COLLECTOR_CONTROL_METHODS = [...providerMethods, 'wechatCaptureSnapshot', 'wechatCaptureConfigure', 'wechatCaptureConnect', 'wechatCaptureGroups', 'wechatCaptureMessages', 'wechatCaptureBatches', 'wechatCaptureAction', 'wechatCaptureChunks', 'wechatCaptureCleanup', 'captureSnapshot', 'captureConfigure', 'captureConnect', 'captureGroups', 'captureMessages', 'captureBatches', 'captureAction', 'captureChunks', 'captureCleanup', 'captureSetApiKey', 'captureRefreshApiKey', 'localSourceEvidence', 'sourceAttachments', 'sourceAttachmentOpen', 'spaceSnapshot', 'spaceConfigure', 'spaceCleanup'] as const;
 export type CollectorControlMethod = typeof COLLECTOR_CONTROL_METHODS[number];
 export interface CollectorControlAPI { invoke(method: CollectorControlMethod, input?: unknown): Promise<unknown> }
 const methodSchema = z.enum(COLLECTOR_CONTROL_METHODS);

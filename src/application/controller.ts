@@ -34,7 +34,7 @@ import { ledgerCashflowQuestion } from '../ai/ledger-cashflow-evidence';
 import { isLedgerClarificationAnswer } from '../shared/command-continuation';
 import { ledgerAttachmentHistory, pendingAttachmentAction, readOnlyAttachmentTurn } from '../shared/command-attachments';
 
-export interface ControllerOptions { automaticBackup?(repository: Repository): void; planner: PlannerService; repository: Repository; ledger?: LedgerService; getApiKey(): Promise<string | null>; getPriceQuote?(model: string, currency: 'CNY' | 'USD'): PriceQuote | null; getModelInputModalities?(model: string): string[] | null; runModel?: ModelRequestRunner; afterModelRequest?(): void; fetch?: typeof fetch; now?(): string; selectCourseFile?(): Promise<SelectedCourseFile | null> }
+export interface ControllerOptions { completeModel?: import('../ai/provider').CompleteModel; getModelProviderInfo?(): import('../shared/ai-provider').ProviderInfo; automaticBackup?(repository: Repository): void; planner: PlannerService; repository: Repository; ledger?: LedgerService; getApiKey(): Promise<string | null>; getPriceQuote?(model: string, currency: 'CNY' | 'USD'): PriceQuote | null; getModelInputModalities?(model: string): string[] | null; runModel?: ModelRequestRunner; afterModelRequest?(): void; fetch?: typeof fetch; now?(): string; selectCourseFile?(): Promise<SelectedCourseFile | null> }
 const hash = (input: unknown) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 export function createController(options: ControllerOptions) {
   const { repository, planner } = options; const running = new Map<string, { fingerprint: string; promise: Promise<unknown> }>(); const analyzing = new Map<string, Promise<ApiResult<AnalysisResult>>>();
@@ -59,6 +59,7 @@ export function createController(options: ControllerOptions) {
     running.set(id, { fingerprint, promise }); void promise.finally(() => running.delete(id)); return promise;
   }
   function requireImageModel(modelName: string) {
+    if (options.getModelProviderInfo?.().provider === 'chatgpt') return;
     const modalities = options.getModelInputModalities?.(modelName);
     if (modalities && !modalities.includes('image')) throw new WorkflowError('VALIDATION', '当前模型不支持图片输入，请在设置中选择支持图片的模型后重试；原始图片已保留');
   }
@@ -67,7 +68,7 @@ export function createController(options: ControllerOptions) {
       const settings = planner.snapshot().settings;
       if (messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'))) requireImageModel(settings.model);
       try {
-        const result = await completeJson({ key: await options.getApiKey(), settings, autoQuote: options.getPriceQuote?.(settings.model, settings.pricingCurrency), messages, schema, operationId: `request:${hash(operationId)}:${randomUUID()}`, purpose, now: now(), fetch: options.fetch, onUsage: usage => repository.addUsage(usage) });
+        const result = await (options.completeModel ?? completeJson)({ key: options.getModelProviderInfo?.().provider === 'chatgpt' ? null : await options.getApiKey(), settings, autoQuote: options.getPriceQuote?.(settings.model, settings.pricingCurrency), messages, schema, operationId: `request:${hash(operationId)}:${randomUUID()}`, purpose, now: now(), fetch: options.fetch, onUsage: usage => repository.addUsage(usage) });
         return result.value;
       } catch (error) {
         if (error instanceof WorkflowError && error.code === 'AI_RESPONSE') throw new WorkflowError(error.code, `${stage}失败：${error.message}`, error.retryable);

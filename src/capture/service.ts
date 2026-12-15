@@ -70,7 +70,7 @@ export function createCaptureService(options: {
   platform?: CapturePlatform;
   store: CaptureStore; repository: Repository;
   credentials: { get(): Promise<string | null>; set(value: string | null): Promise<unknown>; status(): { configured: boolean } };
-  getApiKey(): Promise<string | null>; extract(input: DocumentInput, signal?: AbortSignal): Promise<DocumentExtraction>;
+  completeModel?: import('../ai/provider').CompleteModel; getAiProvider?(): import('../shared/ai-provider').ProviderInfo; getApiKey(): Promise<string | null>; extract(input: DocumentInput, signal?: AbortSignal): Promise<DocumentExtraction>;
   getPriceQuote?(model: string, currency: 'CNY' | 'USD'): PriceQuote | null;
   getModelInputModalities?(model: string): string[] | null;
   refreshModelSettings?(): Promise<void>;
@@ -365,10 +365,11 @@ export function createCaptureService(options: {
       store.setAttachmentStatus(a.id, cause instanceof AttachmentDownloadError ? cause.status : 'failed', message, cause instanceof AttachmentDownloadError && cause.retryable);
     } finally { emit(); }
   }
-  const paidAnalysisPaused = () => store.config().offPeakOnly && isDeepSeekPeakTime(Date.now());
+  const usesDeepSeek = () => options.getAiProvider?.().provider !== 'chatgpt';
+  const paidAnalysisPaused = () => usesDeepSeek() && store.config().offPeakOnly && isDeepSeekPeakTime(Date.now());
   function scheduleOffPeakWake() {
     const config = store.config(), now = Date.now();
-    const delay = timer && config.analysisEnabled && config.accountId && config.groupIds.length && config.offPeakOnly ? deepSeekOffPeakDelayMs(now) : 0;
+    const delay = timer && config.analysisEnabled && config.accountId && config.groupIds.length && usesDeepSeek() && config.offPeakOnly ? deepSeekOffPeakDelayMs(now) : 0;
     const wakeAt = delay ? now + delay : 0;
     if (wakeAt === offPeakWakeAt) return;
     if (offPeakWake) clearTimeout(offPeakWake);
@@ -381,7 +382,7 @@ export function createCaptureService(options: {
     if (!item || !owner || owner.deleted || item.status === 'deleted' || ['voice', 'video'].includes(item.kind)
         || !permitted(owner.accountId, owner.groupId, false) || isAddressedElsewhere(owner))
       throw new WorkflowError('VALIDATION', '附件不可用，请核对账号、所选群和原消息');
-    if (!store.config().analysisEnabled || store.credentialPause()) throw new WorkflowError('VALIDATION', '请先恢复分析并配置有效密钥');
+    if (!store.config().analysisEnabled || store.credentialPause()) throw new WorkflowError('VALIDATION', usesDeepSeek() ? '请先恢复分析并配置有效密钥' : '请先登录 ChatGPT 并恢复分析');
     if (running || draining || connectPromise) throw new WorkflowError('CONFLICT', '正在处理其他请求，请稍后再试');
     const job = store.createAttachmentBatch(item);
     await tick(job.id);
@@ -447,7 +448,7 @@ export function createCaptureService(options: {
               emit(); continue;
             }
           }
-          await analyzeCapture({ store, repository: options.repository, batch: store.batch(batch.id)!, requestBudget: active || target ? Infinity : 1, getApiKey: async () => {
+          await analyzeCapture({ store, completeModel: options.completeModel, getAiProvider: options.getAiProvider, repository: options.repository, batch: store.batch(batch.id)!, requestBudget: active || target ? Infinity : 1, getApiKey: async () => {
             const key = await options.getApiKey(); requestCredentialGeneration = credentialGeneration; return key;
           }, refreshModelSettings: options.refreshModelSettings, getPriceQuote: options.getPriceQuote, getModelInputModalities: options.getModelInputModalities, runModel: options.runModel, afterRequest: () => {
             options.afterModelRequest?.();

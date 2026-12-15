@@ -1,3 +1,4 @@
+import { AiProviderSnapshotSchema, type AiProviderSnapshot } from '../shared/ai-provider';
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import { AccountStateSchema } from '../shared/account';
 import { CaptureSnapshotSchema } from '../shared/capture';
@@ -30,6 +31,18 @@ function accountChanged(listener: Parameters<DesktopAPI['onAccountChanged']>[0])
 }
 // Explicit fixed methods only: no ipcRenderer, event objects or arbitrary channels cross contextBridge.
 const api = {
+  aiProviderSnapshot: () => invoke('aiProviderSnapshot'), aiProviderConfigure: (value: unknown) => invoke('aiProviderConfigure', value),
+  chatgptLogin: (value?: unknown) => invoke('chatgptLogin', value), chatgptCancelLogin: () => invoke('chatgptCancelLogin'),
+  chatgptSelectAccount: (value: unknown) => invoke('chatgptSelectAccount', value), chatgptLogout: () => invoke('chatgptLogout'),
+  chatgptRefreshModels: () => invoke('chatgptRefreshModels'), chatgptTestConnection: () => invoke('chatgptTestConnection'),
+  onAiProviderChanged(listener: (value: AiProviderSnapshot) => void) {
+    const handler = (_event: IpcRendererEvent, value: unknown) => {
+      const parsed = AiProviderSnapshotSchema.safeParse(value);
+      if (parsed.success) listener(parsed.data);
+    };
+    ipcRenderer.on('planner:ai-provider-changed', handler);
+    return () => ipcRenderer.removeListener('planner:ai-provider-changed', handler);
+  },
   busyExportPreview: (request: unknown) => invoke('busyExportPreview', request), busyExportSave: (request: unknown) => invoke('busyExportSave', request),
   planExportPreview: (request: unknown) => invoke('planExportPreview', request), planExportSave: (request: unknown) => invoke('planExportSave', request),
   planImportOpen: () => invoke('planImportOpen'), planImportConfirm: (request: unknown) => invoke('planImportConfirm', request), planImportTemplate: () => invoke('planImportTemplate'),

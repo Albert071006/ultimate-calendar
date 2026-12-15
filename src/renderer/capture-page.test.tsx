@@ -14,7 +14,7 @@ const time = '2026-10-23T12:00:00+08:00';
 const oldMessage = { id: 'old-message', accountId: '10001', groupId: 'g1', messageId: 'raw-old', groupName: '旧账号群', senderName: '旧群成员', sentAt: time, importedAt: time, text: '旧账号原文', changed: false, deleted: false,
   attachments: [{ id: 'old-attachment', name: '旧账号附件.txt', kind: 'file' as const, status: 'ready' as const, size: 8, error: null, chunkCount: 1 }] };
 const oldPage = { items: [oldMessage], total: 1, offset: 0, limit: 30 };
-function fixture(initial?: Partial<CaptureSnapshot>, reference?: NonNullable<Source['captureRef']>, modalities?: string[] | null, scope: 'local' | 'cloud' = 'local', platform: 'qq' | 'wechat' = 'qq', openSpace?: () => void) {
+function fixture(initial?: Partial<CaptureSnapshot>, reference?: NonNullable<Source['captureRef']>, modalities?: string[] | null, scope: 'local' | 'cloud' = 'local', platform: 'qq' | 'wechat' = 'qq', openSpace?: () => void, provider?: DesktopAPI['aiProviderSnapshot']) {
   let state = CaptureSnapshotSchema.parse({ config: { accountId: '10001', groupIds: [], enabled: false }, connection: 'online', accountLabel: 'QQ 1***1', accountName: '测试同学', error: null,
     lastReceivedAt: null, credentialConfigured: true,
     stats: { messages: 0, attachments: 0, attachmentBytes: 0, pendingMessages: 0, batches: 0, pendingBatches: 0, uncertainBatches: 0, failedAttachments: 0 }, coverage: [], ...initial });
@@ -29,6 +29,7 @@ function fixture(initial?: Partial<CaptureSnapshot>, reference?: NonNullable<Sou
   const batch = { id: 'batch-1', operationId: 'op-1', accountId: '10001', groupId: 'g1', status: 'uncertain' as const, createdAt: time, updatedAt: time, messageCount: 2, attemptCount: 1, error: '未取得响应' };
   const account = emptyAccountState(); account.models.data = [{ id: 'test-model', ...(modalities ? { inputModalities: modalities } : {}) }];
   const api = {
+    aiProviderSnapshot: provider,
     resourceOpen: vi.fn(async () => ({ ok: true, data: { opened: true } })),
     accountSnapshot: async () => ({ ok: true, data: account }), onAccountChanged: () => () => {},
     captureSnapshot: vi.fn(async () => ({ ok: true, data: structuredClone(state) })),
@@ -499,4 +500,13 @@ it('explains skipped files and sends only the individual attachment action', asy
   expect(screen.getByText(/当前规则已跳过/)).toBeTruthy();
   fireEvent.click(screen.getByText('单独发送分析'));
   await waitFor(() => expect(f.action).toHaveBeenCalledWith({ action: 'analyze-attachment', attachmentId: 'old-attachment' }));
+});
+
+it.each(['qq', 'wechat'] as const)('shows the local ChatGPT provider for %s without DeepSeek warnings', async platform => {
+  fixture({}, undefined, ['text'], 'cloud', platform, undefined, async () => ({ ok: true, data: {
+    config: { provider: 'chatgpt', chatgptModel: 'test-chatgpt', chatgptReasoningEffort: 'default' },
+    chatgpt: { accounts: [], activeAccountId: null, authenticated: true, pendingLogin: false, planEnabled: true, models: [], modelsUpdatedAt: null, error: null },
+  } }));
+  expect(await screen.findByText(/当前 ChatGPT 模型：test-chatgpt · 已登录/)).toBeTruthy();
+  expect(screen.queryByText(/当前 DeepSeek 模型|当前模型不支持图片|仅在空闲半价时段/)).toBeNull();
 });

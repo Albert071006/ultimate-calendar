@@ -20,4 +20,5 @@ export type PlannerClient = Omit<Pick<DesktopAPI, typeof PLANNER_CLIENT_METHODS[
   ledgerMutate(request: LedgerMutationRequest): Promise<ApiResult<LedgerMutationResult | QueuedWrite>>;
 };
 /** Abilities only the Windows host has: files, credentials, backups, updates, QQ capture, tray navigation. */
-export type HostCapabilities = Omit<DesktopAPI, typeof PLANNER_CLIENT_METHODS[number]>;
+type ProviderCapabilities = import('./ai-provider').AiProviderAPI;
+export type HostCapabilities = Omit<DesktopAPI, typeof PLANNER_CLIENT_METHODS[number] | keyof ProviderCapabilities> & Partial<ProviderCapabilities>;

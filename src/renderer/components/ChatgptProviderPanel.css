@@ -1,0 +1,16 @@
+.provider-panel {
+  border: 0;
+  padding: 0;
+  margin: 0 0 12px;
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+}
+.provider-panel legend { padding: 0 0 10px; font-weight: 600; }
+.provider-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.provider-account-bar { padding: 10px 12px; border-radius: 8px; background: #f3f7f3; border: 1px solid #dfe9e2; }
+.provider-controls { align-items: flex-end; }
+.provider-actions label { display: grid; gap: 5px; min-width: 0; }
+.provider-actions select { max-width: min(100%, 22rem); }
+.provider-actions button[aria-pressed="true"] { background: #21594e; color: white; border-color: #21594e; }
+.provider-panel p { margin: 0; overflow-wrap: anywhere; }

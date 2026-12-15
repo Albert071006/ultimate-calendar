@@ -1,3 +1,4 @@
+import { AiProviderConfigSchema, AiProviderSnapshotSchema, ChatgptTestResultSchema } from '../shared/ai-provider';
 import { BackupProgressSchema } from '../shared/backup-progress';
 import { z } from 'zod';
 import { PlannerChangesRequestSchema, PlannerChangesSchema } from '../shared/contracts';
@@ -16,6 +17,10 @@ import { CaptureConfigSchema, CaptureSnapshotSchema, CaptureGroupSchema, Capture
 import { CaptureConnectSchema, CaptureActionSchema, CaptureChunksRequestSchema, CaptureChunksSchema } from '../shared/capture-api';
 import { SnapshotSchema, MutationRequestSchema, MutationResultSchema, IdSchema, ImportSourceRequestSchema, SourceSchema, AnalyzeSourceRequestSchema, AnalysisResultSchema, CommandRequestSchema, CommandResultSchema, CourseImportRequestSchema, CourseImportResultSchema, SaveSettingsRequestSchema, SettingsSchema, SetApiKeyRequestSchema, KeyStatusSchema, BackupResultSchema, RestoreRequestSchema, RestoreResultSchema, SelectedImageSchema, CommandDocumentSchema, MAX_COMMAND_DOCUMENTS, apiResultSchema } from '../shared/contracts';
 export const requests = {
+  aiProviderSnapshot: z.undefined(), aiProviderConfigure: AiProviderConfigSchema,
+  chatgptLogin: z.strictObject({ accountId: z.string().uuid().optional() }).optional(), chatgptCancelLogin: z.undefined(),
+  chatgptSelectAccount: z.strictObject({ id: z.string().uuid() }), chatgptLogout: z.undefined(),
+  chatgptRefreshModels: z.undefined(), chatgptTestConnection: z.undefined(),
   busyExportPreview: BusyExportRequestSchema, busyExportSave: PlanExportSaveRequestSchema,
   planExportPreview: PlanExportRequestSchema, planExportSave: PlanExportSaveRequestSchema,
   planImportOpen: z.undefined(), planImportConfirm: PlanImportConfirmSchema, planImportTemplate: z.undefined(),
@@ -36,6 +41,10 @@ export const requests = {
   backupStatus: z.undefined(), backup: z.undefined(), restore: RestoreRequestSchema,
 } as const;
 export const responses = {
+  aiProviderSnapshot: apiResultSchema(AiProviderSnapshotSchema), aiProviderConfigure: apiResultSchema(AiProviderSnapshotSchema),
+  chatgptLogin: apiResultSchema(AiProviderSnapshotSchema), chatgptCancelLogin: apiResultSchema(AiProviderSnapshotSchema),
+  chatgptSelectAccount: apiResultSchema(AiProviderSnapshotSchema), chatgptLogout: apiResultSchema(AiProviderSnapshotSchema),
+  chatgptRefreshModels: apiResultSchema(AiProviderSnapshotSchema), chatgptTestConnection: apiResultSchema(ChatgptTestResultSchema),
   busyExportPreview: apiResultSchema(BusyExportPreviewSchema), busyExportSave: apiResultSchema(PlanExportSaveResultSchema),
   planExportPreview: apiResultSchema(PlanExportPreviewSchema), planExportSave: apiResultSchema(PlanExportSaveResultSchema),
   planImportOpen: apiResultSchema(PlanImportPreviewSchema.nullable()), planImportConfirm: apiResultSchema(PlanImportResultSchema), planImportTemplate: apiResultSchema(z.strictObject({ saved: z.boolean() })),

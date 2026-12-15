@@ -400,7 +400,7 @@ function validateResponse(value: CaptureExtraction, units: AnalysisUnit[], exist
   }
 }
 /** Durable checkpoints precede every subsequent paid request; requests never retry implicitly. */
-export async function analyzeCapture(options: { store: CaptureStore; repository: Repository; batch: CaptureBatch; getApiKey(): Promise<string | null>; refreshModelSettings?(): Promise<void>; getPriceQuote?(model: string, currency: 'CNY' | 'USD'): PriceQuote | null; getModelInputModalities?(model: string): string[] | null; runModel?: ModelRequestRunner; afterRequest?(): void; onProgress?(): void; canContinue(): boolean; canStartRequest?(): boolean; fetch?: typeof fetch; requestBudget?: number }): Promise<void> {
+export async function analyzeCapture(options: { store: CaptureStore; repository: Repository; batch: CaptureBatch; completeModel?: import('../ai/provider').CompleteModel; getAiProvider?(): import('../shared/ai-provider').ProviderInfo; getApiKey(): Promise<string | null>; refreshModelSettings?(): Promise<void>; getPriceQuote?(model: string, currency: 'CNY' | 'USD'): PriceQuote | null; getModelInputModalities?(model: string): string[] | null; runModel?: ModelRequestRunner; afterRequest?(): void; onProgress?(): void; canContinue(): boolean; canStartRequest?(): boolean; fetch?: typeof fetch; requestBudget?: number }): Promise<void> {
   const { store, repository, batch } = options;
   if (batch.status === 'result-ready' || batch.status === 'applied') { applyCaptureResult(store, repository, batch, options.onProgress); return; }
   const prior = CheckpointSchema.safeParse(batch.result);
@@ -408,7 +408,9 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
   // Saved paid output is local work and must remain resumable without cloud/key access.
   const scope = resolveCaptureScope(store.config(), batch.groupId);
   const prepared = prior.success ? null : prepareAnalysis(store, batch);
-  if (prepared?.units.length) await options.refreshModelSettings?.();
+  const provider = options.getAiProvider?.();
+  const chatgpt = provider?.provider === 'chatgpt';
+  if (!chatgpt && prepared?.units.length) await options.refreshModelSettings?.();
   const settings = repository.snapshot().settings;
   const plan = prior.success ? prior.data : { ...prepared!, units: prepared!.units.map(saveUnit) };
   const { units: actualUnits, warnings } = prior.success ? hydrateUnits(store, batch, prior.data) : prepared!;
@@ -422,12 +424,12 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
     const message = batchMessagesById.get(id);
     return message && { ...message, audience: recipients.get(id)!.audience, hasAttachments: store.attachments(id).length > 0 };
   };
-  const modalities = options.getModelInputModalities?.(settings.model);
+  const modalities = chatgpt ? ['image'] : options.getModelInputModalities?.(settings.model);
   if (modalities && !modalities.includes('image') && actualUnits.some(unit => eligible(unit) && unit.imageDataUrl)) throw new WorkflowError('VALIDATION', '当前选定模型不支持图片；请切换到支持图片的模型后重读资料，原图仍保留');
   const profile = locationProfile(settings);
   // Empty context preserves pre-profile checkpoints; saved paid fragments remain resumable.
   const profileFingerprint = profile.campus || profile.locationContext || profile.personalContext ? { userProfile: profile } : {};
-  const planFingerprint = hashInput({ version: ANALYSIS_VERSION, model: settings.model, ...profileFingerprint,
+  const planFingerprint = hashInput({ version: ANALYSIS_VERSION, model: chatgpt ? 'chatgpt:' + (provider.configuredModel ?? provider.model) : settings.model, ...profileFingerprint,
     ...(plan.attachmentDedupe === 1 ? { attachmentDedupe: 1 } : {}), ...(plan.documentGrouping === 1 ? { documentGrouping: 1 } : {}),
     ...(plan.passiveQuestionFilter === 1 ? { passiveQuestionFilter: 1 } : {}),
     ...(plan.noticeFirst === 1 ? { noticeFirst: 1 } : {}),
@@ -514,13 +516,16 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
     checkRequestAllowed();
     await runModel(async () => {
       checkRequestAllowed();
-      if (repository.snapshot().settings.model !== settings.model) throw new WorkflowError('CONFLICT', '排队期间已更改模型，尚未发出此请求；请使用当前模型重读资料');
+      if (!chatgpt && repository.snapshot().settings.model !== settings.model) throw new WorkflowError('CONFLICT', '排队期间已更改模型，尚未发出此请求；请使用当前模型重读资料');
       if (JSON.stringify(locationProfile(repository.snapshot().settings)) !== JSON.stringify(profile)) throw new WorkflowError('CONFLICT', '排队期间个人背景已改变，尚未发出此请求；请核对设置后重试或重读资料');
-      const apiKey = await options.getApiKey();
+      const apiKey = chatgpt ? null : await options.getApiKey();
+      const current = options.getAiProvider?.();
+      if (provider?.provider !== current?.provider || (chatgpt && provider.model && current?.model !== provider.model))
+        throw new WorkflowError('CONFLICT', 'AI 服务或模型已切换，请核对后重试');
       checkRequestAllowed();
-      if (!apiKey) throw new WorkflowError('NO_API_KEY', '请在设置中配置 DeepSeek 密钥后，手动重试本批次');
+      if (!chatgpt && !apiKey) throw new WorkflowError('NO_API_KEY', '请在设置中配置 DeepSeek 密钥后，手动重试本批次');
       const currentSettings = repository.snapshot().settings;
-      if (currentSettings.model !== settings.model) throw new WorkflowError('CONFLICT', '云端模型已变化，尚未发出请求；请核对后重读资料');
+      if (!chatgpt && currentSettings.model !== settings.model) throw new WorkflowError('CONFLICT', '云端模型已变化，尚未发出请求；请核对后重读资料');
       if (JSON.stringify(locationProfile(currentSettings)) !== JSON.stringify(profile)) throw new WorkflowError('CONFLICT', '云端个人背景已变化，尚未发出请求；请核对设置后重试或重读资料');
       // Effort changes affect the next paid request, never a saved response or its receipt hash.
       const effort = store.config().analysisReasoningEffort;
@@ -553,12 +558,13 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
       store.startAttempt(batch.id, hashInput({ planFingerprint, key, ...(details ? { details } : {}) }));
       paidRequests++;
       try {
-        await completeJson({ key: apiKey, settings: requestSettings, messages, schema: z.json(), operationId: 'qq-request:' + randomUUID(), purpose: 'source', now: nowInstant(), maxAttempts: 1, timeoutMs: Math.max(90_000, reasoningRequest(requestSettings).timeoutMs), autoQuote: options.getPriceQuote?.(settings.model, settings.pricingCurrency), fetch: options.fetch, onUsage: usage => repository.addUsage(usage),
+        const complete: import('../ai/provider').CompleteModel = options.completeModel ?? completeJson;
+        await complete({ key: apiKey, settings: requestSettings, messages, schema: z.json(), operationId: 'qq-request:' + randomUUID(), purpose: 'source', now: nowInstant(), maxAttempts: 1, timeoutMs: chatgpt ? 300_000 : Math.max(90_000, reasoningRequest(requestSettings).timeoutMs), autoQuote: options.getPriceQuote?.(settings.model, settings.pricingCurrency), fetch: options.fetch, onUsage: usage => repository.addUsage(usage),
           onParsedResponse(value) {
             checkpoint.pendingResponse = { key, value: z.json().parse(wire.decode(value)), candidateIds: existing.map(candidate => candidate.id) };
             store.savePendingResponse(batch.id, checkpoint);
           },
-        });
+        }, effort);
         if (!promoteResponse()) requestIndex--;
       } finally { options.afterRequest?.(); }
     });

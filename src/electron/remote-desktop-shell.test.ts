@@ -395,3 +395,19 @@ describe('cloud desktop device shell', () => {
     expect(f.collector.close).not.toHaveBeenCalled();
   });
 });
+
+it('relays local browser sign-in completion without sending account operations to cloud RPC', async () => {
+  const f = fixture(false);
+  const config = { provider: 'chatgpt', chatgptReasoningEffort: 'default', chatgptModel: '' };
+  const chatgpt = { accounts: [], activeAccountId: null, models: [], modelsUpdatedAt: null, error: null,
+    authenticated: false, planEnabled: false, pendingLogin: true };
+  const completed = { config, chatgpt: { ...chatgpt, authenticated: true, planEnabled: true, pendingLogin: false } };
+  f.collector.invoke.mockResolvedValueOnce({ ok: true, data: { config, chatgpt } }).mockResolvedValueOnce({ ok: true, data: completed });
+  await f.shell.handle('chatgptLogin', {});
+  expect(f.collector.invoke).toHaveBeenCalledWith('chatgptLogin', {});
+  await vi.advanceTimersByTimeAsync(800);
+  expect(f.window.webContents.send).toHaveBeenLastCalledWith('planner:ai-provider-changed', completed);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(f.collector.invoke).toHaveBeenCalledTimes(2);
+  expect(f.rpc).not.toHaveBeenCalled();
+});

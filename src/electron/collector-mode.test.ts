@@ -271,3 +271,19 @@ describe('WeChat collector lifecycle', () => {
     } finally { rmSync(value.root, { recursive: true, force: true }); }
   });
 });
+
+it('routes both local collectors through one provider without a cloud key', async () => {
+  const value = fixture(), original = value.dependencies.createCaptureService!;
+  const services: Parameters<typeof original>[0][] = [];
+  value.dependencies.createCaptureService = input => { services.push(input); return original(input); };
+  const mode = await startCollectorMode(value.root, value.dependencies);
+  try {
+    expect(await mode.api.invoke('aiProviderConfigure', { provider: 'chatgpt', secret: 'reject' })).toMatchObject({ ok: false });
+    expect(await mode.api.invoke('aiProviderConfigure', { provider: 'chatgpt' })).toMatchObject({ ok: true });
+    expect(await mode.api.invoke('aiProviderSnapshot')).toMatchObject({ ok: true, data: { config: { provider: 'chatgpt' } } });
+    expect(services).toHaveLength(2);
+    for (const input of services) expect(input.getAiProvider?.()).toMatchObject({ provider: 'chatgpt', supportsImages: true });
+    expect(await mode.api.invoke('chatgptRefreshModels')).toMatchObject({ ok: false, error: { code: 'AUTH' } });
+    expect(value.keyGet).not.toHaveBeenCalled();
+  } finally { await mode.close(); rmSync(value.root, { recursive: true, force: true }); }
+});

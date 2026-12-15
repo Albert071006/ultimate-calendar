@@ -1,3 +1,4 @@
+import { ChatgptProviderPanel, useAiProvider } from './ChatgptProviderPanel';
 import { BackupStatusPanel } from './BackupStatusPanel';
 import { operationPending } from '../operation-feedback';
 import { useRef, useState } from "react";
@@ -46,6 +47,8 @@ function LocalSettings({
     s = snapshot.settings;
   const keyStatus = snapshot.keyStatus;
   const cloud = keyStatus.scope === 'cloud';
+  const provider = useAiProvider(ui.host);
+  const chatgpt = !cloud && provider.snapshot?.config.provider === 'chatgpt';
   const expectedSettings = useRef(s);
   const account = useAccount(ui.host);
   const [model, setModel] = useState(s.model),
@@ -95,7 +98,7 @@ function LocalSettings({
         campus: get("campus"),
         locationContext: get("locationContext"),
         personalContext: get("personalContext"),
-        model: get("model"),
+        model: chatgpt ? s.model : get("model"),
         ...(s.reasoningEffort !== undefined || reasoningEffort !== 'none' ? { reasoningEffort } : {}),
         showPending: data.has("showPending"),
         closeToTray: data.has("closeToTray"),
@@ -109,9 +112,9 @@ function LocalSettings({
         termStart: get("termStart") || null,
         termWeeks: Number(get("termWeeks")),
         periodMap,
-        pricingMode,
-        pricingCurrency,
-        tokenPrices: pricingMode === 'manual'
+        pricingMode: chatgpt ? s.pricingMode : pricingMode,
+        pricingCurrency: chatgpt ? s.pricingCurrency : pricingCurrency,
+        tokenPrices: chatgpt ? s.tokenPrices : pricingMode === 'manual'
           ? {
               model: get("model"),
               inputPerMillion: Number(get("inputPrice")),
@@ -185,6 +188,7 @@ function LocalSettings({
   return (
     <div className="settings-page">
       {cloud && !hide('ai') && <CloudApiKeySettings ui={ui} />}
+      {cloud && !hide('ai') && ui.host?.aiProviderSnapshot && <section className="settings-card settings-group"><ChatgptProviderPanel state={provider} cloud /></section>}
       {updates && !hide("update") && <div className="settings-card settings-group"><SoftwareUpdate updates={updates} plannerBusy={ui.busy} /></div>}
       <form onSubmit={e => { e.preventDefault(); void save(e.currentTarget); }}
         onInvalidCapture={e => {
@@ -195,8 +199,9 @@ function LocalSettings({
           while (group) { group.open = true; group = group.parentElement?.closest('details') ?? null; }
         }}>
         <section className="settings-card settings-group" aria-labelledby="settings-ai-title" data-section="ai" hidden={hide("ai")}>
-          <div className="settings-group-heading"><h3 id="settings-ai-title">AI 与费用</h3><span>DeepSeek</span></div>
-          <div className="settings-ai-overview">
+          <div className="settings-group-heading"><h3 id="settings-ai-title">AI 与费用</h3><span>{chatgpt ? 'ChatGPT' : 'DeepSeek'}</span></div>
+          {!cloud && <ChatgptProviderPanel state={provider} cloud={false} />}
+          {!chatgpt && <><div className="settings-ai-overview">
             <div className="settings-account">{keyStatus.loadError ? <div className="warning" role="status">
           <p>{{ unavailable: '系统加密服务暂不可用', read: '暂时无法读取密钥文件', decrypt: '暂时无法解密已保存的密钥', invalid: '已保存的密钥内容无法识别' }[keyStatus.loadError]}。程序会自动重试，也可以点击下方按钮重新读取，无需先覆盖原密钥。</p>
           <button type="button" onClick={() => void retryKey()} disabled={ui.busy}>重新读取已保存密钥</button>
@@ -329,6 +334,7 @@ function LocalSettings({
             {pricingMode === 'manual' ? `手动单价仅绑定 ${model}，由你维护；缓存单价留空时按输入单价估算。` : pricingMode === 'off' ? '新的请求只记录 token 数，不计算费用。' : '官方价格未取得或已过期时，只记录 token 用量。'}
           </p></div>
           </details>
+          </>}
           <details className="settings-disclosure api-usage">
         <summary>
           <strong>API 使用记录</strong>

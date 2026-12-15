@@ -24,7 +24,7 @@ function readyState(): AccountState {
       sourceUrl: 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/' }], rule: '合成时段规则' }, updatedAt: stamp, loading: false, error: null },
   });
 }
-function fixture(settings: Partial<SettingsValue> = {}, initial = readyState(), tokenUsage: TokenUsage[] = [], keyStatus: Partial<KeyStatus> = {}) {
+function fixture(settings: Partial<SettingsValue> = {}, initial = readyState(), tokenUsage: TokenUsage[] = [], keyStatus: Partial<KeyStatus> = {}, provider?: Partial<DesktopAPI>) {
   const snapshot = SnapshotSchema.parse({ schemaVersion: 1, sources: [], candidates: [], tasks: [], blocks: [], goals: [], courses: [], courseExceptions: [], preferences: [], feedback: [],
     settings, journal: [], tokenUsage, keyStatus: { configured: initial.configured, sessionOnly: false, ...keyStatus } });
   let account = initial;
@@ -49,7 +49,7 @@ function fixture(settings: Partial<SettingsValue> = {}, initial = readyState(), 
     onChanged: () => () => {}, onNavigate: () => () => {},
     accountSnapshot: vi.fn(async () => ({ ok: true as const, data: structuredClone(account) })), refreshAccount,
     onAccountChanged: (listener: (state: AccountState) => void) => { changed = listener; return unsubscribe; },
-    saveSettings, retryApiKey, setApiKey,
+    saveSettings, retryApiKey, setApiKey, ...provider,
   } as unknown as DesktopAPI;
   function Harness() { const ui = usePlanner(api, api); return ui.snapshot ? <Settings snapshot={ui.snapshot} ui={ui} courses={courses} /> : null; }
   const view = render(<Harness />);
@@ -277,4 +277,24 @@ describe('DeepSeek account settings', () => {
     expect(screen.queryByText('正在刷新余额…')).toBeNull();
     expect(screen.getByText('12.345678')).toBeTruthy();
   });
+});
+
+it.each(['local', 'cloud'] as const)('keeps provider configuration local in %s settings', async scope => {
+  const { AiProviderSnapshotSchema } = await import('../shared/ai-provider');
+  const data = AiProviderSnapshotSchema.parse({ config: {}, chatgpt: { authenticated: true, planEnabled: true,
+    pendingLogin: false, accounts: [], activeAccountId: null, models: [{ id: 'model-a', name: 'Model A' }], modelsUpdatedAt: null, error: null } });
+  const configure = vi.fn(async (config: typeof data.config) => ({ ok: true as const, data: { ...data, config } }));
+  const f = fixture({}, readyState(), [], scope === 'cloud' ? { scope } : {}, {
+    aiProviderSnapshot: async () => ({ ok: true, data }), aiProviderConfigure: configure,
+    chatgptTestConnection: async () => ({ ok: true, data: { ok: true, model: 'model-a', reasoningEffort: 'default', latencyMs: 23 } }),
+  });
+  fireEvent.click(await screen.findByRole('button', { name: 'ChatGPT 账号（会员额度）' }));
+  expect(await screen.findByText('已登录 · 已授权会员额度')).toBeTruthy();
+  expect(!!screen.queryByText('12.345678')).toBe(scope === 'cloud');
+  fireEvent.change(screen.getByLabelText(/ChatGPT 模型/), { target: { value: 'model-a' } });
+  await waitFor(() => expect(configure).toHaveBeenCalledWith(expect.objectContaining({ chatgptModel: 'model-a' })));
+  await act(async () => {});
+  fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+  expect(await screen.findByText(/连接成功 · model-a · 23 ms/)).toBeTruthy();
+  expect(f.saveSettings).not.toHaveBeenCalled();
 });

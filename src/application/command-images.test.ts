@@ -177,3 +177,22 @@ describe('assistant image execution', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+it('routes receipt images and ledger parsing through ChatGPT without reading a DeepSeek key', async () => {
+  const { completeChatgptJson } = await import('../ai/chatgpt-responses');
+  const { repository, planner, ledger } = setup([]);
+  const getApiKey = vi.fn(async () => null);
+  const replies = [route, expense];
+  const fetchImpl = vi.fn<typeof fetch>(async () => new Response('data: ' + JSON.stringify({ type: 'response.completed', response: {
+    output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(replies.shift()) }] }],
+    usage: { input_tokens: 4, output_tokens: 6, total_tokens: 10 } } }) + '\n\n'));
+  const controller = createController({ repository, planner, ledger, now: () => at, getApiKey,
+    getModelInputModalities: () => ['text'], getModelProviderInfo: () => ({ provider: 'chatgpt', model: 'synthetic', supportsImages: true }),
+    completeModel: request => completeChatgptJson({ ...request, model: 'synthetic', getAccessToken: async () => 'fake', fetchImpl }),
+  });
+  const result = await controller.command({ operationId: 'chatgpt-image', text: '按附件记录这一次午饭消费', images: [image] });
+  expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
+  expect(getApiKey).not.toHaveBeenCalled();
+  expect(String(fetchImpl.mock.calls.at(-1)?.[1]?.body)).toContain('input_image');
+  expect(repository.snapshot().tokenUsage).toHaveLength(2);
+});

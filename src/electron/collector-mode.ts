@@ -1,6 +1,7 @@
+import { createAiProviderService } from '../ai/provider';
 import { existsSync, lstatSync } from 'node:fs';
 import { isAbsolute, join, parse, resolve } from 'node:path';
-import { safeStorage, session, shell } from 'electron';
+import { net, safeStorage, session, shell } from 'electron';
 import { z } from 'zod';
 import { createRepository, type Repository } from '../storage/repository';
 import { createCaptureStore, type CaptureStore } from '../capture/store';
@@ -56,6 +57,7 @@ export async function startCollectorMode(directory: string, dependencies: Collec
   let queue: ReturnType<typeof createModelRequestQueue> | undefined;
   let space: ReturnType<typeof createSpaceManager> | undefined;
   let keySync: CollectorKeySync | undefined;
+  let provider: Awaited<ReturnType<typeof createAiProviderService>> | undefined;
   let account: CollectorAccount | undefined;
   let activeCalls = 0;
   const subscribers = new Set<(snapshot: CaptureSnapshot) => void>();
@@ -64,7 +66,7 @@ export async function startCollectorMode(directory: string, dependencies: Collec
     closing = true;
     closePromise = (async () => {
       capture?.beginDrain?.(); wechat?.beginDrain?.();
-      account?.stop();
+      provider?.dispose(); account?.stop();
       space?.stop();
       const timer = setTimeout(() => abort.abort(), Math.max(0, dependencies.shutdownGraceMs ?? 600_000)); timer.unref();
       try {
@@ -104,12 +106,13 @@ export async function startCollectorMode(directory: string, dependencies: Collec
       },
       async onChanged(value) {
         account?.resetKey();
+        if (provider?.providerId() === 'chatgpt') return;
         await capture?.credentialsChanged?.({ configured: value.configured, revision: value.revision, sourceId: value.sourceId });
         await wechat?.credentialsChanged?.({ configured: value.configured, revision: value.revision, sourceId: value.sourceId });
         try { dependencies.onCloudKeyChanged?.(value); } catch { /* Observers cannot change the saved credential. */ }
       },
       onConfiguredKeyVerified() {
-        if (closing) return;
+        if (closing || provider?.providerId() === 'chatgpt') return;
         for (const service of [capture, wechat]) {
           try { service?.resumeAfterCloudKeySync?.(); }
           catch { warn('COLLECTOR_RECOVER_SYNC_PAUSE_FAILED'); }
@@ -119,7 +122,7 @@ export async function startCollectorMode(directory: string, dependencies: Collec
     });
     documents = (dependencies.createDocumentExtractor ?? createDocumentExtractor)();
     queue = (dependencies.createModelRequestQueue ?? createModelRequestQueue)();
-    const transport = dependencies.fetch ?? fetch;
+    const transport: typeof fetch = dependencies.fetch ?? (typeof net?.fetch === 'function' ? ((input, init) => net.fetch(input as Parameters<typeof net.fetch>[0], init as Parameters<typeof net.fetch>[1])) : fetch);
     const cancellableFetch: typeof fetch = async (input, init) => {
       if (abort.signal.aborted || closed) throw new WorkflowError('CANCELLED', '采集模式正在退出，未继续请求模型');
       const signal = AbortSignal.any([abort.signal, ...(init?.signal ? [init.signal] : [])]);
@@ -136,7 +139,19 @@ export async function startCollectorMode(directory: string, dependencies: Collec
       return key;
     };
     account = (dependencies.createAccountService ?? createAccountService)({ getApiKey, fetch: cancellableFetch, isVisible: () => false });
+    const ai = provider = await createAiProviderService({
+      directory, encryption, fetch: cancellableFetch, openExternal: url => shell.openExternal(url),
+      deepseekModel: () => repository!.snapshot().settings.model, deepseekConfigured: () => keys.status().configured,
+      onChanged(snapshot, credentialsChanged) {
+        if (closing || !credentialsChanged) return;
+        if (snapshot.config.provider === 'chatgpt') account?.stop();
+        else account?.start();
+        if (provider?.isConfigured()) for (const service of [capture, wechat])
+          void service?.credentialsChanged?.({ configured: true });
+      },
+    });
     const captureOptions: Parameters<typeof createCaptureService>[0] = {
+      completeModel: ai.completeJson, getAiProvider: ai.activeProviderInfo,
       refreshModelSettings: () => keySync?.refresh({ respectBackoff: true }) ?? Promise.resolve(),
       store, repository, credentials: bridgeKeys, extract: documents.extract, runModel: queue.run, fetch: cancellableFetch,
       onChanged: emitCapture, getApiKey, getPriceQuote: account.quote,
@@ -153,6 +168,7 @@ export async function startCollectorMode(directory: string, dependencies: Collec
       clearCache: dependencies.clearCache ?? (() => session.defaultSession.clearCache()),
     });
     const handlers: Record<string, (input: any) => unknown | Promise<unknown>> = {
+      ...ai.handlers,
       // Only the authenticated local control pipe exposes this; no renderer or cloud read-back route.
       captureSetApiKey: async input => {
         if (keySync) throw new WorkflowError('CONFLICT', '本机分析密钥由云端管理，请更新云端密钥后同步');
@@ -211,7 +227,8 @@ export async function startCollectorMode(directory: string, dependencies: Collec
     await capture.start();
     await wechat.start();
     keySync?.start();
-    account.start();
+    if (ai.providerId() === 'deepseek') account.start();
+    else account.stop();
     space.start();
     return {
       close, api,

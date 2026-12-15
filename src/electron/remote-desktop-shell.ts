@@ -1,3 +1,4 @@
+import { AiProviderSnapshotSchema, providerMethods } from '../shared/ai-provider';
 import { app, dialog, Menu, nativeImage, Notification, powerMonitor, Tray, type BrowserWindow, type MenuItemConstructorOptions } from 'electron';
 import { NsisUpdater } from 'electron-updater';
 import { spawn } from 'node:child_process';
@@ -102,6 +103,7 @@ export function createRemoteDesktopShell(options: Options) {
     const result = await collector.invoke('captureSnapshot');
     if (collectorAction || closed || quitting) return;
     updateCollectorStatus(result, result.ok ? 'running' : await collector.processState());
+    if (result.ok) void refreshProvider();
     await renewTrayOwnership();
   }
   async function ensureCollector() {
@@ -220,7 +222,28 @@ export function createRemoteDesktopShell(options: Options) {
     else if (production && collector) { event.preventDefault(); app.quit(); }
   };
   const onResume = () => { void tick(); void refreshCollectorStatus(); };
+  // The collector uses a request/reply pipe. Poll only while browser authorization is pending.
+  let lastProvider = '';
+  async function refreshProvider() {
+    if (!collector || closed) return;
+    try {
+      const result = await collector.invoke('aiProviderSnapshot');
+      if (result.ok) publishProvider(result.data);
+    } catch { /* The next status update retries when the collector is available. */ }
+  }
+  let loginTimer: ReturnType<typeof setTimeout> | undefined;
+  function publishProvider(data: unknown) {
+    if (closed || window.isDestroyed()) return;
+    const parsed = AiProviderSnapshotSchema.safeParse(data);
+    if (!parsed.success) return;
+    const serialized = JSON.stringify(parsed.data);
+    if (serialized !== lastProvider) send('planner:ai-provider-changed', parsed.data);
+    lastProvider = serialized;
+    clearTimeout(loginTimer);
+    if (parsed.data.chatgpt.pendingLogin && collector) loginTimer = setTimeout(refreshProvider, 750);
+  }
   function close() {
+    clearTimeout(loginTimer);
     if (closed) return; closed = true;
     if (timer) clearInterval(timer);
     if (ownershipTimer) clearInterval(ownershipTimer);
@@ -253,7 +276,12 @@ export function createRemoteDesktopShell(options: Options) {
   return {
     snapshot, patch, saveDeviceSettings, close, isInstalling: updates.isInstalling,
     setTrayItems(items: MenuItemConstructorOptions[]) { extraTrayItems = items; refreshTray(); },
-    async handle(method: string): Promise<ApiResult<unknown> | null> {
+    async handle(method: string, value?: unknown): Promise<ApiResult<unknown> | null> {
+      if (collector && (providerMethods as readonly string[]).includes(method)) {
+        const result = await collector.invoke(method as typeof providerMethods[number], value);
+        if (result.ok) publishProvider(result.data);
+        return result;
+      }
       if (method === 'updateSnapshot') return { ok: true, data: updates.snapshot() };
       if (method === 'checkForUpdates') return updates.checkForUpdates();
       if (method === 'downloadUpdate') return updates.downloadUpdate();

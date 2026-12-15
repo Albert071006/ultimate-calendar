@@ -1,3 +1,4 @@
+import { useAiProvider } from './ChatgptProviderPanel';
 import { useMemo, useState } from "react";
 import type {
   CourseImportResult,
@@ -23,6 +24,7 @@ export function ImportDialog({
   settings: () => void;
 }) {
   const mobile = useMobile();
+  const chatgpt = useAiProvider(ui.snapshot?.keyStatus.scope === 'cloud' ? null : ui.host).snapshot?.config.provider === 'chatgpt';
   const [kind, setKind] = useState<"text" | "image">("text"),
     [text, setText] = useState(""),
     [label, setLabel] = useState(""),
@@ -73,7 +75,7 @@ export function ImportDialog({
     <div className="editor-form">
       <p className="hint">{cloud
         ? '原文先保存在云端。你点提交后才发给 DeepSeek 分析，分析完成后会清理云端原文。'
-        : '原文先保存在本机。你点提交后才发给 DeepSeek 分析。'}
+        : chatgpt ? '原文先保存在本机。你点提交后才发给 ChatGPT 分析。' : '原文先保存在本机。你点提交后才发给 DeepSeek 分析。'}
         {cloud && ui.host && '桌面端也会尝试保留本机副本。'}
         缺少发送时间时，相对日期会留待确认。
       </p>
@@ -147,7 +149,7 @@ export function ImportDialog({
         </div>
       )}
       {savedId && <p className="success">原文已保存，可在导入记录重试。</p>}
-      {!ui.snapshot?.keyStatus.configured && (
+      {!chatgpt && !ui.snapshot?.keyStatus.configured && (
         <div className="warning">
           DeepSeek 尚未配置。你可以先保存原文。
           <button onClick={settings}>{ui.host ? '前往设置密钥' : '去填写 Key'}</button>
@@ -201,6 +203,7 @@ export function SourceViewer({
   onCapture?: (reference: NonNullable<Source['captureRef']>) => void;
 }) {
   const mobile = useMobile();
+  const chatgpt = useAiProvider(ui.snapshot?.keyStatus.scope === 'cloud' ? null : ui.host).snapshot?.config.provider === 'chatgpt';
   const [ack, setAck] = useState(false);
   const source = storedSource.captureRef?.cleared ? clearedCaptureSource(storedSource) : storedSource;
   async function retry() {
@@ -282,7 +285,7 @@ export function SourceViewer({
       )}
       {source.text && <pre className="original-text">{source.text}</pre>}
       {source.error && <p className="error">{source.error}</p>}
-      {!ui.snapshot?.keyStatus.configured && ui.host && (
+      {!chatgpt && !ui.snapshot?.keyStatus.configured && ui.host && (
         <button onClick={settings}>配置 DeepSeek 密钥</button>
       )}
       {!source.captureRef && <button

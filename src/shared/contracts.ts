@@ -359,7 +359,7 @@ export const JournalSummarySchema = z.strictObject({ id: IdSchema, operationId: 
   origin: z.enum(['manual', 'ai']), message: shortText, changes: z.array(EntityChangeSchema), undoneAt: InstantSchema.nullable(), undoable: z.boolean(),
   displayTitle: shortText.optional(), displayDetails: z.array(shortText).max(21).optional() });
 export type JournalSummary = z.infer<typeof JournalSummarySchema>;
-export const TokenUsageSchema = z.strictObject({ id: IdSchema, operationId: IdSchema, createdAt: InstantSchema, model: z.string().max(100),
+export const TokenUsageSchema = z.strictObject({ costMode: z.literal('off').optional(), id: IdSchema, operationId: IdSchema, createdAt: InstantSchema, model: z.string().max(100),
   purpose: z.enum(['source', 'command', 'courses']), inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative(),
   cachedInputTokens: z.number().int().nonnegative().default(0), totalTokens: z.number().int().nonnegative(),
   estimatedCost: z.number().finite().nonnegative().nullable().default(null), currency: z.enum(['CNY', 'USD']).nullable().default(null),
@@ -560,7 +560,8 @@ export const QuitStateSchema = z.strictObject({
 });
 export type QuitState = z.infer<typeof QuitStateSchema>;
 
-export interface DesktopAPI extends importCaptureAPI, ResourceDesktopAPI, Partial<PlanImportDesktopAPI>, Partial<PlanExportDesktopAPI>, Partial<BusyExportDesktopAPI>, Partial<SourceAttachmentDesktopAPI> {
+import type { AiProviderAPI } from './ai-provider';
+export interface DesktopAPI extends Partial<AiProviderAPI>, importCaptureAPI, ResourceDesktopAPI, Partial<PlanImportDesktopAPI>, Partial<PlanExportDesktopAPI>, Partial<BusyExportDesktopAPI>, Partial<SourceAttachmentDesktopAPI> {
   localSourceEvidence(request: z.input<typeof LocalSourceEvidenceRequestSchema>): Promise<ApiResult<z.infer<typeof LocalSourceEvidenceSchema>>>;
   onQuitState?(listener: (state: QuitState) => void): () => void;
   cancelQuit?(): Promise<boolean>;

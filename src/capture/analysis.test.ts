@@ -382,3 +382,23 @@ describe('capture analysis and durable candidate application', () => {
     expect(calls).toBe(0); expect(store.batch(saved.id)?.attempts).toEqual([]);
   });
 });
+
+it('saves ChatGPT capture usage and the paid checkpoint without fetching a cloud key', async () => {
+  const { completeChatgptJson } = await import('../ai/chatgpt-responses');
+  const { store, repository, batch } = setup();
+  const active = batch(), getApiKey = vi.fn(async () => null), refreshModelSettings = vi.fn(async () => {});
+  store.saveConfig({ ...store.config(), analysisReasoningEffort: 'inherit' });
+  await analyzeCapture({ ...options(store, repository), batch: active, getApiKey, refreshModelSettings,
+    getAiProvider: () => ({ provider: 'chatgpt', model: 'test', supportsImages: true }),
+    completeModel: (request, effort) => {
+      expect(effort).toBe('inherit');
+      return completeChatgptJson({ ...request, model: 'test', getAccessToken: async () => 'fake',
+        fetchImpl: async () => new Response('data: ' + JSON.stringify({ type: 'response.completed', response: {
+          output: [{ type: 'message', content: [{ type: 'output_text', text: '{"candidates":[]}' }] }],
+          usage: { input_tokens: 4, output_tokens: 6, total_tokens: 10 } } }) + '\n\n') });
+    } });
+  expect(getApiKey).not.toHaveBeenCalled();
+  expect(refreshModelSettings).not.toHaveBeenCalled();
+  expect(store.batch(active.id)?.status).toBe('applied');
+  expect(repository.snapshot().tokenUsage[0]).toMatchObject({ model: 'test', costMode: 'off', estimatedCost: null });
+});

@@ -1,3 +1,4 @@
+import { useAiProvider } from './ChatgptProviderPanel';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ApiResult, Source } from '../../shared/contracts';
 import { CaptureAnalysisScopeSchema, allowsCaptureAttachment, resolveCaptureScope, type BatchStatus, CaptureConfigSchema, isDeepSeekPeakTime, type AttachmentSummary, type CaptureBatchView, type CaptureConfig, type CaptureGroup, type CaptureMessageView, type CaptureSnapshot } from '../../shared/capture';
@@ -43,6 +44,8 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
       captureCleanup: host.wechatCaptureCleanup, onCaptureChanged: host.onWechatCaptureChanged };
   }, [ui.host, wechat]);
   const cloudMode = ui.snapshot?.keyStatus?.scope === 'cloud';
+  const provider = useAiProvider(api).snapshot;
+  const chatgpt = provider?.config.provider === 'chatgpt' ? provider.chatgpt : null;
   const account = useAccount(api);
   const model = ui.snapshot?.settings.model;
   const modelModalities = account.state?.models.data?.find(item => item.id === model)?.inputModalities;
@@ -251,7 +254,7 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
   if (!api) return <div className="empty-state">请在 Windows 桌面应用中打开{label}采集。</div>;
   if (!snapshot) return <div className="capture-page"><p role={error ? 'alert' : 'status'} className={error ? 'error' : undefined}>{error || `正在读取${label}采集状态…`}</p></div>;
   const analysisPausedReason = !snapshot.config.analysisEnabled && !(wechat && snapshot.connection === 'error') ? snapshot.error : null;
-  const peakPaused = snapshot.config.analysisEnabled && snapshot.config.offPeakOnly && isDeepSeekPeakTime(Date.now());
+  const peakPaused = !chatgpt && snapshot.config.analysisEnabled && snapshot.config.offPeakOnly && isDeepSeekPeakTime(Date.now());
   const batchWait = snapshot.config.batchWaitSeconds;
   const scope = snapshot.config.analysisScope ?? CaptureAnalysisScopeSchema.parse({});
   const saveScope = (change: Partial<Scope>) => void configure({ analysisScope: { ...scope, ...change } }, 'AI 分析范围已保存。');
@@ -327,21 +330,22 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
       </section>
       <section className="settings-card">
         <h3>收集与分析</h3>
-        {model && <div className="capture-model-info"><p className="hint">当前 DeepSeek 模型：{model}</p><p className={modelModalities && !modelModalities.includes('image') ? 'warning' : 'hint'}>{modelModalities ? modelModalities.includes('image') ? '模型接口标注支持图片输入，图片与扫描页会送交该模型识别。' : '当前模型不支持图片输入。图片与扫描页会保留并提示处理失败；请在设置中选择支持图片的模型后重读资料。' : '接口尚未说明图片能力。图片会保留在请求中；模型拒绝时显示错误，不会当作已读完。'}</p>{account.error && <p className="warning">{account.error}</p>}<button disabled={account.refreshing} onClick={() => void account.refresh()}>{account.refreshing ? '正在刷新模型信息…' : '刷新模型信息'}</button></div>}
+        {chatgpt && <p className="hint">当前 ChatGPT 模型：{provider?.config.chatgptModel || chatgpt.models[0]?.id || '默认模型'} · {chatgpt.authenticated ? chatgpt.planEnabled ? '已登录' : '已登录，未授权会员额度' : '未登录，请前往 AI 与费用登录'}</p>}
+        {!chatgpt && model && <div className="capture-model-info"><p className="hint">当前 DeepSeek 模型：{model}</p><p className={modelModalities && !modelModalities.includes('image') ? 'warning' : 'hint'}>{modelModalities ? modelModalities.includes('image') ? '模型接口标注支持图片输入，图片与扫描页会送交该模型识别。' : '当前模型不支持图片输入。图片与扫描页会保留并提示处理失败；请在设置中选择支持图片的模型后重读资料。' : '接口尚未说明图片能力。图片会保留在请求中；模型拒绝时显示错误，不会当作已读完。'}</p>{account.error && <p className="warning">{account.error}</p>}<button disabled={account.refreshing} onClick={() => void account.refresh()}>{account.refreshing ? '正在刷新模型信息…' : '刷新模型信息'}</button></div>}
         <div className="capture-switch-row"><div><strong>{snapshot.config.enabled ? '正在收集选定群' : '收集已暂停'}</strong><p className="hint">最近收到：{snapshot.lastReceivedAt ? displayInstant(snapshot.lastReceivedAt) : '尚未收到消息'}</p></div><button disabled={busy || (!snapshot.config.enabled && (snapshot.connection !== 'online' || !snapshot.config.groupIds.length))} onClick={() => void configure({ enabled: !snapshot.config.enabled }, snapshot.config.enabled ? '已暂停收集。' : '已启用选定群收集。')}>{snapshot.config.enabled ? '暂停收集' : '开始收集'}</button></div>
-        {snapshot.cloudKeySync && <p className={snapshot.cloudKeySync.state === 'error' ? 'warning' : 'hint'} role="status">{snapshot.cloudKeySync.state === 'ready' ? snapshot.cloudKeySync.configured ? '密钥已与云端同步；手机或电脑修改后会自动更新。' : '云端密钥已清除；保存新密钥后会自动同步。' : snapshot.cloudKeySync.state === 'syncing' ? '正在同步云端密钥…' : snapshot.cloudKeySync.message || '密钥暂未同步，连接恢复后会自动重试。'}</p>}
-        <div className="capture-switch-row"><div><strong>{snapshot.config.analysisEnabled ? '自动分析已开启' : snapshot.analysisWaitingForKey ? '等待有效密钥，更新后自动继续' : '自动分析已暂停'}</strong><p className="hint">暂停分析后继续收集；已发出的请求会保存结果。</p>{analysisPausedReason && <p className="warning" role="alert">暂停原因：{analysisPausedReason}</p>}{peakPaused && <p className="warning" role="status">当前为高峰时段，自动分析将在空闲时段恢复。</p>}</div><button disabled={busy} onClick={() => snapshot.analysisWaitingForKey ? void action('pause-analysis') : void configure({ analysisEnabled: !snapshot.config.analysisEnabled }, snapshot.config.analysisEnabled ? '已暂停新的 AI 分析请求。' : analysisStartedNotice)}>{snapshot.config.analysisEnabled ? '暂停分析' : snapshot.analysisWaitingForKey ? '停止等待密钥' : '开启分析'}</button></div>
+        {!chatgpt && snapshot.cloudKeySync && <p className={snapshot.cloudKeySync.state === 'error' ? 'warning' : 'hint'} role="status">{snapshot.cloudKeySync.state === 'ready' ? snapshot.cloudKeySync.configured ? '密钥已与云端同步；手机或电脑修改后会自动更新。' : '云端密钥已清除；保存新密钥后会自动同步。' : snapshot.cloudKeySync.state === 'syncing' ? '正在同步云端密钥…' : snapshot.cloudKeySync.message || '密钥暂未同步，连接恢复后会自动重试。'}</p>}
+        <div className="capture-switch-row"><div><strong>{snapshot.config.analysisEnabled ? '自动分析已开启' : snapshot.analysisWaitingForKey ? chatgpt ? '等待 ChatGPT 重新授权' : '等待有效密钥，更新后自动继续' : '自动分析已暂停'}</strong><p className="hint">暂停分析后继续收集；已发出的请求会保存结果。</p>{analysisPausedReason && <p className="warning" role="alert">暂停原因：{analysisPausedReason}</p>}{peakPaused && <p className="warning" role="status">当前为高峰时段，自动分析将在空闲时段恢复。</p>}</div><button disabled={busy} onClick={() => snapshot.analysisWaitingForKey ? void action('pause-analysis') : void configure({ analysisEnabled: !snapshot.config.analysisEnabled }, snapshot.config.analysisEnabled ? '已暂停新的 AI 分析请求。' : analysisStartedNotice)}>{snapshot.config.analysisEnabled ? '暂停分析' : snapshot.analysisWaitingForKey ? chatgpt ? '停止等待授权' : '停止等待密钥' : '开启分析'}</button></div>
         <div className="form-grid capture-analysis-options">
           <label>合批等待时间<select disabled={busy} value={batchWait} onChange={event => void configure({ batchWaitSeconds: Number(event.target.value) }, '合批等待时间已保存。')}>
             {!batchWaitOptions.some(([seconds]) => seconds === batchWait) && <option value={batchWait}>{batchWait} 秒</option>}
             {batchWaitOptions.map(([seconds, name]) => <option key={seconds} value={seconds}>{name}</option>)}
           </select></label>
           <label>群分析思考强度<select disabled={busy} value={snapshot.config.analysisReasoningEffort} onChange={event => void configure({ analysisReasoningEffort: event.target.value as CaptureConfig['analysisReasoningEffort'] }, '群分析思考强度已保存。')}>
-            <option value="none">关闭思考（推荐省流）</option><option value="low">低</option><option value="high">高</option><option value="max">最高</option><option value="inherit">跟随 AI 设置</option>
+            <option value="none">{chatgpt ? '模型默认' : '关闭思考（推荐省流）'}</option><option value="low">低</option><option value="high">高</option><option value="max">最高</option><option value="inherit">跟随 AI 设置</option>
           </select></label>
         </div>
-        <label className="check capture-off-peak"><input type="checkbox" disabled={busy} checked={snapshot.config.offPeakOnly} onChange={event => void configure({ offPeakOnly: event.target.checked }, '自动分析时段已保存。')} />仅在空闲半价时段自动分析</label>
-        <p className="fine-print">避开工作日 9:00–12:00、14:00–18:00 双倍高峰价（北京时间）。期间照常收集消息，随时可点「立即分析」。</p>
+        {!chatgpt && <><label className="check capture-off-peak"><input type="checkbox" disabled={busy} checked={snapshot.config.offPeakOnly} onChange={event => void configure({ offPeakOnly: event.target.checked }, '自动分析时段已保存。')} />仅在空闲半价时段自动分析</label>
+        <p className="fine-print">避开工作日 9:00–12:00、14:00–18:00 双倍高峰价（北京时间）。期间照常收集消息，随时可点「立即分析」。</p></>}
         <fieldset className="capture-scope" disabled={busy}>
           <legend>AI 分析范围</legend>
           <ScopeRule label="全局规则" rule={scope.defaultRule} change={defaultRule => saveScope({ defaultRule })} />
@@ -365,7 +369,7 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
           <div><strong>{snapshot.stats.failedAttachments}</strong><span>附件待查看</span></div>
         </div>
         <div className="toolbar"><button disabled={busy || !configuredAccount || !snapshot.config.analysisEnabled} onClick={() => void action('analyze')}>立即分析</button><button disabled={busy || snapshot.connection !== 'online' || !snapshot.config.enabled} onClick={() => void action('backfill')}>补采最近 7 天</button></div>
-        <p className="fine-print">自动分析不设每日预算上限，沿用设置中的 DeepSeek 模型与真实余额。{wechat ? '可分析文字、卡片标题，以及电脑微信已缓存或下载的图片和文件。消息发出超过 3 天后，日历会停止自动重试没读到的附件。以后想看时，在电脑微信打开原件，再点“重试此批”即可。语音、视频和压缩包需手动查看。' : '语音、视频和压缩包需手动查看。'}</p>
+        <p className="fine-print">{chatgpt ? '自动分析使用 ChatGPT 会员额度。' : '自动分析不设每日预算上限，沿用设置中的 DeepSeek 模型与真实余额。'}{wechat ? '可分析文字、卡片标题，以及电脑微信已缓存或下载的图片和文件。消息发出超过 3 天后，日历会停止自动重试没读到的附件。以后想看时，在电脑微信打开原件，再点“重试此批”即可。语音、视频和压缩包需手动查看。' : '语音、视频和压缩包需手动查看。'}</p>
       </section>
     </div>
     <section className="settings-card capture-records">

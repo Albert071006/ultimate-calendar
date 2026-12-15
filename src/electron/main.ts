@@ -1,6 +1,7 @@
+import { createAiProviderService } from '../ai/provider';
 import { createQuitController } from './quit';
 import { cancelQuitRequest, quitChannels } from './protocol';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, safeStorage, session, shell, Tray, type IpcMainInvokeEvent, type IpcMainEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, safeStorage, session, shell, Tray, type IpcMainInvokeEvent, type IpcMainEvent } from 'electron';
 import { join, basename, extname } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -211,12 +212,24 @@ async function start() {
   stopAccount = account.stop;
   const modelQueue = createModelRequestQueue();
   const modelModalities = (model: string) => account.snapshot().models.data?.find(item => item.id === model)?.inputModalities ?? null;
-  const controller = createController({ repository: repo, planner, ledger: localLedger, getApiKey: async () => {
+  const providerFetch: typeof fetch = typeof net?.fetch === 'function' ? ((input, init) => net.fetch(input as Parameters<typeof net.fetch>[0], init as Parameters<typeof net.fetch>[1])) : fetch;
+  const ai = await createAiProviderService({
+    directory: data, encryption: safeStorage, fetch: providerFetch, openExternal: url => shell.openExternal(url),
+    deepseekModel: () => repo.snapshot().settings.model, deepseekConfigured: () => keys.status().configured,
+    onChanged(snapshot, credentialsChanged) {
+      if (window && !window.isDestroyed()) window.webContents.send('planner:ai-provider-changed', snapshot);
+      if (!credentialsChanged) return;
+      if (snapshot.config.provider === 'chatgpt') account.stop();
+      else account.start();
+      if (ai.isConfigured()) for (const service of [capture, wechat]) void service.credentialsChanged({ configured: true });
+    },
+  });
+  const controller = createController({ completeModel: ai.completeJson, getModelProviderInfo: ai.activeProviderInfo, repository: repo, planner, ledger: localLedger, getApiKey: async () => {
     const key = await keys.get();
     if (!key && keys.status().loadError) throw new WorkflowError('STORAGE', '已保存的密钥暂未载入，请在设置中重新读取；无需重复填写');
     return key;
   }, getPriceQuote: account.quote, runModel: modelQueue.run, getModelInputModalities: modelModalities,
-    afterModelRequest: () => { void account.refresh({ force: true, balanceOnly: true }); }, selectCourseFile: async () => {
+    afterModelRequest: () => { if (ai.providerId() === 'deepseek') void account.refresh({ force: true, balanceOnly: true }); }, selectCourseFile: async () => {
     const result = await dialog.showOpenDialog(window!, { title: '选择课表 CSV/XLSX', properties: ['openFile'], filters: [{ name: '课表', extensions: ['csv', 'xlsx'] }] });
     if (result.canceled || !result.filePaths[0]) return null;
     const path = result.filePaths[0]; const extension = extname(path).toLowerCase();
@@ -231,20 +244,20 @@ async function start() {
   const bridgeKeys = createKeyStore(join(data, 'credentials', 'qq-bridge.bin'), safeStorage);
   try { await bridgeKeys.initialize(); } catch { /* Surface a missing connection; preserve encrypted credentials. */ }
   const documents = createDocumentExtractor();
-  const capture = createCaptureService({ store: captureStore, repository: repo, credentials: bridgeKeys,
+  const capture = createCaptureService({ completeModel: ai.completeJson, getAiProvider: ai.activeProviderInfo, store: captureStore, repository: repo, credentials: bridgeKeys,
     getApiKey: keys.get, getPriceQuote: account.quote, extract: documents.extract, runModel: modelQueue.run, getModelInputModalities: modelModalities,
-    afterModelRequest: () => { void account.refresh({ force: true, balanceOnly: true }); },
+    afterModelRequest: () => { if (ai.providerId() === 'deepseek') void account.refresh({ force: true, balanceOnly: true }); },
     onChanged: state => { if (window && !window.isDestroyed()) window.webContents.send('planner:capture-changed', CaptureSnapshotSchema.parse(state)); },
     onPlannerChanged: () => changed({ reason: 'analysis' }),
   });
-  const wechat = createCaptureService({ platform: 'wechat', store: wechatStore, repository: repo, credentials: wechatCredentials,
+  const wechat = createCaptureService({ completeModel: ai.completeJson, getAiProvider: ai.activeProviderInfo, platform: 'wechat', store: wechatStore, repository: repo, credentials: wechatCredentials,
     bridgeFactory: createLocalWechatBridge(data), getApiKey: keys.get, getPriceQuote: account.quote, extract: documents.extract,
     runModel: modelQueue.run, getModelInputModalities: modelModalities,
-    afterModelRequest: () => { void account.refresh({ force: true, balanceOnly: true }); },
+    afterModelRequest: () => { if (ai.providerId() === 'deepseek') void account.refresh({ force: true, balanceOnly: true }); },
     onChanged: state => { if (window && !window.isDestroyed()) window.webContents.send('planner:wechat-capture-changed', CaptureSnapshotSchema.parse(state)); },
     onPlannerChanged: () => changed({ reason: 'analysis' }),
   });
-  stopCapture = () => { capture.stop(); wechat.stop(); documents.dispose(); wechatStore.close(); captureStore.close(); };
+  stopCapture = () => { ai.dispose(); capture.stop(); wechat.stop(); documents.dispose(); wechatStore.close(); captureStore.close(); };
   const suspendCaptures = () => {
     if (capture.busy() || wechat.busy()) throw new WorkflowError('CONFLICT', '群消息仍在处理，请稍后重试');
     capture.suspendForRestore(); wechat.suspendForRestore();
@@ -332,7 +345,7 @@ async function start() {
     command: async request => workflow(async () => { const result = await controller.command(request); changed({ reason: 'mutation', domains: result.ok && result.data.conversationState?.domain === 'ledger' ? ['planner', 'ledger'] : ['planner'] }); return result; }),
     importCourses: async request => workflow(async () => { const pending = controller.importCourses(request); changed({ reason: 'import' }); const result = await pending; changed({ reason: 'import' }); return result; }),
     saveSettings: async request => { const result = await controller.saveSettings(request); if (result.ok) { applyAutoLaunch(result.data.autoLaunch); changed({ reason: 'settings' }); } return result; },
-    setApiKey: async request => { const status = await keys.set(request.key); account.resetKey(); changed({ reason: 'key' }); return { ok: true, data: status }; },
+    setApiKey: async request => { const status = await keys.set(request.key); account.resetKey(); if (ai.providerId() === 'deepseek' && status.configured) for (const service of [capture, wechat]) void service.credentialsChanged({ configured: true }); changed({ reason: 'key' }); return { ok: true, data: status }; },
     retryApiKey: async () => { const status = await keys.retry(); if (status.configured) void account.refresh({ force: true }); return { ok: true, data: status }; },
     selectCommandDocuments: async () => {
       const result = await dialog.showOpenDialog(window!, { title: '选择供生活助手读取的文件', properties: ['openFile', 'multiSelections'], filters: [{ name: '文档与表格', extensions: COMMAND_DOCUMENT_EXTENSIONS }] });
@@ -416,6 +429,10 @@ async function start() {
       if (method === 'spaceCleanup') return handler(request);
       activeRequests++;
       try {
+        if (Object.hasOwn(ai.handlers, method)) {
+          const invoke = ai.handlers[method as keyof typeof ai.handlers] as (input: unknown) => unknown;
+          return { ok: true, data: await invoke(request) };
+        }
         const cursor = repo.cursor(), result = await resources.handle(method, request) ?? await handler(request);
         if (['mutate', 'undo', 'importSource', 'analyzeSource', 'command', 'importCourses', 'saveSettings', 'planImportConfirm'].includes(method)
           && result && typeof result === 'object' && 'ok' in result && result.ok) {
@@ -470,7 +487,8 @@ async function start() {
   timer = setInterval(() => { if (quitting) return; const catchUp = Date.now() - lastTick > 90_000; lastTick = Date.now(); void check(catchUp); }, 30_000);
   powerMonitor.on('resume', () => { if (quitting) return; lastTick = Date.now(); allowance.check(); void check(true); void account.refresh({ force: true, balanceOnly: true }); });
   applyAutoLaunch(repo.snapshot().settings.autoLaunch);
-  account.start();
+  if (ai.providerId() === 'deepseek') account.start();
+  else account.stop();
   updates.start();
   space.start();
   void capture.start().catch(() => { /* Connection detail is shown in the QQ page. */ });
