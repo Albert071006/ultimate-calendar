@@ -1,3 +1,4 @@
+import { allowsCaptureAttachment, resolveCaptureScope } from '../shared/capture';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { SourceSchema, CandidateSchema, type Source, type Candidate } from '../shared/contracts';
@@ -106,7 +107,7 @@ function compactAttachmentText(units: AnalysisUnit[]): AnalysisUnit[] {
 }
 const maxGroupImages = 4;
 const maxGroupImageBytes = 24 * 1024 * 1024;
-export function prepareAnalysis(store: CaptureStore, batch: CaptureBatch, options: { deduplicateAttachments?: boolean; documentGrouping?: boolean; passiveQuestionFilter?: boolean; noticeFirst?: boolean; attachmentContext?: boolean; sharedCards?: boolean; inlineImages?: boolean } = {}): Plan {
+export function prepareAnalysis(store: CaptureStore, batch: CaptureBatch, options: { restoreUnits?: Checkpoint['units']; deduplicateAttachments?: boolean; documentGrouping?: boolean; passiveQuestionFilter?: boolean; noticeFirst?: boolean; attachmentContext?: boolean; sharedCards?: boolean; inlineImages?: boolean } = {}): Plan {
   const units: AnalysisUnit[] = []; const warnings: SourceWarning[] = [];
   const inlineImages = options.noticeFirst !== false && options.inlineImages !== false;
   const deduplicate = options.deduplicateAttachments !== false ? createAttachmentDeduplicator() : (_attachment: unknown, _message: unknown, values: AnalysisUnit[]) => values;
@@ -117,6 +118,12 @@ export function prepareAnalysis(store: CaptureStore, batch: CaptureBatch, option
     if (textBytes > 200_000 || imageBytes > 96 * 1024 * 1024 || units.length >= 2000) throw new WorkflowError('VALIDATION', '本批资料超过自动分析上限（文字 20 万字符、图片编码合计 96 MB 或 2000 个分片），已停止付费；请将文档拆成较小部分后手动导入，原文仍保留');
     units.push(unit);
   };
+  const scope = resolveCaptureScope(store.config(), batch.groupId);
+  const single = batch.singleAttachmentId;
+  // Rehydrate paid evidence locally even after a rule is tightened. Outbound requests
+  // are independently checked against the current scope before looking up a key.
+  const restored = new Set(options.restoreUnits?.flatMap(unit => [unit.attachmentId, ...(unit.attachmentAliases ?? []).map(alias => alias.attachmentId)]));
+  const restricted = !!single || !Object.values(scope).every(Boolean);
   const messages = store.batchMessages(batch.id).filter(m => !m.deleted);
   const messageText = (message: (typeof messages)[number]) => options.sharedCards === false ? message.text : effectiveMessageText(message);
   // Context is an aid, not a second copy of every long document/message in each paid request.
@@ -127,13 +134,14 @@ export function prepareAnalysis(store: CaptureStore, batch: CaptureBatch, option
     const original = m.sourceMessageId ? store.messageByKey(m.accountId, m.groupId, m.sourceMessageId) : null;
     return (original && !original.deleted && Date.parse(original.sentAt) === Date.parse(m.sentAt) ? [original, m] : [m]).map(value => [value.id, value] as const);
   }));
-  const priorMessages = store.contextMessagesBefore(batch.id, { includeAttachments: options.attachmentContext !== false, includeSharedCards: options.sharedCards !== false });
-  const attachmentContexts = options.attachmentContext === false ? new Map<string, z.infer<typeof AttachmentContextSchema>>() : cachedAttachmentContext(store, batch, [...priorMessages, ...contextMessages.values()]);
-  const context = [...contextMessages.values()].flatMap(m => {
+  const priorMessages = restricted ? [] : store.contextMessagesBefore(batch.id, { includeAttachments: options.attachmentContext !== false, includeSharedCards: options.sharedCards !== false });
+  const attachmentContexts = restricted || options.attachmentContext === false ? new Map<string, z.infer<typeof AttachmentContextSchema>>() : cachedAttachmentContext(store, batch, [...priorMessages, ...contextMessages.values()]);
+  const context = (!scope.text ? [] : single ? messages : [...contextMessages.values()]).flatMap(m => {
     const attachments = attachmentContexts.get(m.id);
     if (contextBudget <= 0 && !attachments) return [];
-    const text = messageText(m).slice(0, Math.min(2000, contextBudget)); contextBudget -= text.length;
+    const text = messageText(m).slice(0, Math.min(single ? 300 : 2000, contextBudget)); contextBudget -= text.length;
     const recipient = recipientContext(m);
+    if (single) recipient.addressedText = null;
     return [{ id: m.id, sentAt: m.sentAt, text, recipient: { ...recipient, addressedText: recipient.addressedText?.slice(0, 2000) ?? null }, ...(attachments ? { attachments } : {}) }];
   });
   let priorBudget = 8000;
@@ -146,9 +154,9 @@ export function prepareAnalysis(store: CaptureStore, batch: CaptureBatch, option
   }).reverse();
   for (const [messageIndex, m] of messages.entries()) {
     const base = { messageId: m.id, accountId: m.accountId, groupId: m.groupId, sentAt: m.sentAt, label: `${m.accountId.startsWith('wechat:') ? '微信' : 'QQ'} · ${m.groupName || m.groupId} · ${m.senderName || '群消息'}` };
-    for (const [index, text] of splitText(messageText(m)).entries()) if (text.trim()) add({ ...base, id: `qqs:${hashInput([m.id, 'text', index])}`, attachmentId: null, locator: `消息正文 ${index + 1}`, text, imageDataUrl: null });
+    if ((scope.text || restored.has(null)) && !single) for (const [index, text] of splitText(messageText(m)).entries()) if (text.trim()) add({ ...base, id: `qqs:${hashInput([m.id, 'text', index])}`, attachmentId: null, locator: `消息正文 ${index + 1}`, text, imageDataUrl: null });
     if (m.changed) warnings.push({ kind: 'message-changed', messageId: m.id });
-    const attachments = store.attachments(m.id);
+    const attachments = store.attachments(m.id).filter(a => single ? a.id === single : restored.has(a.id) || allowsCaptureAttachment(scope, a));
     for (const a of attachments) {
       let incomplete = a.status !== 'ready' || !!a.error;
       const attachmentUnits: AnalysisUnit[] = []; let attachmentText = 0, attachmentImages = 0;
@@ -191,7 +199,7 @@ function saveUnit({ text, imageDataUrl, ...unit }: AnalysisUnit): z.infer<typeof
   return { ...unit, textHash: hashInput(text), imageHash: imageDataUrl ? hashInput(imageDataUrl) : null };
 }
 function hydrateUnits(store: CaptureStore, batch: CaptureBatch, checkpoint: Checkpoint): { units: AnalysisUnit[]; warnings: SavedWarning[] } {
-  const plan = prepareAnalysis(store, batch, { deduplicateAttachments: checkpoint.attachmentDedupe === 1, documentGrouping: checkpoint.documentGrouping === 1, passiveQuestionFilter: checkpoint.passiveQuestionFilter === 1, noticeFirst: checkpoint.noticeFirst === 1, attachmentContext: checkpoint.attachmentContext === 1, sharedCards: checkpoint.sharedCards === 1, inlineImages: checkpoint.inlineImages === 1 });
+  const plan = prepareAnalysis(store, batch, { restoreUnits: checkpoint.units, deduplicateAttachments: checkpoint.attachmentDedupe === 1, documentGrouping: checkpoint.documentGrouping === 1, passiveQuestionFilter: checkpoint.passiveQuestionFilter === 1, noticeFirst: checkpoint.noticeFirst === 1, attachmentContext: checkpoint.attachmentContext === 1, sharedCards: checkpoint.sharedCards === 1, inlineImages: checkpoint.inlineImages === 1 });
   const current = new Map(plan.units.map(unit => [unit.id, unit]));
   const units = checkpoint.units.map(saved => {
     const unit = current.get(saved.id);
@@ -398,13 +406,17 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
   const prior = CheckpointSchema.safeParse(batch.result);
   if (batch.result !== null && !prior.success) throw new WorkflowError('STORAGE', '已保存的分片进度无法读取，已停止继续付费；请核对后选择重新分析');
   // Saved paid output is local work and must remain resumable without cloud/key access.
-  if (!prior.success) await options.refreshModelSettings?.();
-  const settings = repository.snapshot().settings;
+  const scope = resolveCaptureScope(store.config(), batch.groupId);
   const prepared = prior.success ? null : prepareAnalysis(store, batch);
+  if (prepared?.units.length) await options.refreshModelSettings?.();
+  const settings = repository.snapshot().settings;
   const plan = prior.success ? prior.data : { ...prepared!, units: prepared!.units.map(saveUnit) };
   const { units: actualUnits, warnings } = prior.success ? hydrateUnits(store, batch, prior.data) : prepared!;
+  const restricted = !!batch.singleAttachmentId || !Object.values(scope).every(Boolean);
+  if (batch.singleAttachmentId && !actualUnits.length) throw new WorkflowError('VALIDATION', '附件没有可分析的正文或图片');
   const batchMessagesById = new Map(store.batchMessages(batch.id).map(message => [message.id, message]));
   const recipients: RecipientContexts = new Map([...batchMessagesById].map(([id, message]) => [id, recipientContext(message)]));
+  if (!scope.text || batch.singleAttachmentId) for (const recipient of recipients.values()) recipient.addressedText = null;
   const eligible = (unit: AnalysisUnit) => recipients.get(unit.messageId)?.audience !== 'others';
   const originalById = (id: string) => {
     const message = batchMessagesById.get(id);
@@ -435,6 +447,7 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
   });
   const runModel: ModelRequestRunner = options.runModel ?? (work => work());
   const checkRequestAllowed = () => {
+    if (JSON.stringify(scope) !== JSON.stringify(resolveCaptureScope(store.config(), batch.groupId))) throw new WorkflowError('CONFLICT', '分析范围已改变，请核对后重试');
     if (!options.canContinue() || options.canStartRequest?.() === false) throw new WorkflowError('CANCELLED', '分析已暂停，已完成的分片结果保留；恢复分析后继续');
   };
   let paidRequests = 0;
@@ -471,7 +484,7 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
         value = parsed.data;
         const state = repository.read();
         const staged = stagedCandidates(checkpoint.completed, batch, actualUnits, eligible, warnings, state, checkpoint);
-        const existing = recentCaptureCandidates(staged.candidates, staged.sources, batch, staged.preferred, new Set(checkpoint.context.map(message => message.id)));
+        const existing = restricted ? [] : recentCaptureCandidates(staged.candidates, staged.sources, batch, staged.preferred, new Set(checkpoint.context.map(message => message.id)));
         validateResponse(value, eligibleUnits, existing, pending.candidateIds, checkpoint.context);
         stagedCandidates([...checkpoint.completed, { key, value }], batch, actualUnits, eligible, warnings, state, checkpoint);
       } catch (cause) {
@@ -490,6 +503,11 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
       if (!promoteResponse()) requestIndex--;
       continue;
     }
+    if (restricted && !batch.singleAttachmentId && eligibleUnits.some(unit => {
+      if (!unit.attachmentId) return !scope.text;
+      const item = store.attachment(unit.attachmentId);
+      return !item || !allowsCaptureAttachment(scope, item);
+    })) throw new WorkflowError('CONFLICT', '原批次包含当前范围已关闭的内容，请按新规则重读资料，已保存的结果保留');
     if (paidRequests >= Math.max(1, options.requestBudget ?? Infinity)) {
       store.yieldBatch(batch.id); return;
     }
@@ -509,9 +527,10 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
       const requestSettings = { ...settings, reasoningEffort: effort === 'inherit' ? currentSettings.reasoningEffort : effort };
       const state = repository.read();
       const staged = stagedCandidates(checkpoint.completed, batch, actualUnits, eligible, warnings, state, checkpoint);
-      const existing = recentCaptureCandidates(staged.candidates, staged.sources, batch, staged.preferred, new Set(checkpoint.context.map(message => message.id)));
+      const existing = restricted ? [] : recentCaptureCandidates(staged.candidates, staged.sources, batch, staged.preferred, new Set(checkpoint.context.map(message => message.id)));
       const evidence: CaptureDetailEvidence = {};
       if (details) {
+        if (restricted) throw new WorkflowError('CONFLICT', '当前范围不允许补读其他原文，已停止继续付费');
         evidence.context = new Map(details.context.map(id => {
           const original = store.message(id);
           if (!original || original.deleted || original.changed || original.accountId !== batch.accountId || original.groupId !== batch.groupId) throw new WorkflowError('CONFLICT', '补读原文已删除或变化，请校对；未继续付费');
@@ -526,7 +545,9 @@ export async function analyzeCapture(options: { store: CaptureStore; repository:
         }));
         if (JSON.stringify([...evidence.context, ...evidence.candidates]).length > 200_000) throw new WorkflowError('VALIDATION', '请求补读的原文超过单次分析上限，请缩小范围后校对；未静默截断或继续付费');
       }
-      const wire = compactCaptureMessages(batchMessages(eligibleUnits, checkpoint.context, existing, warnings, profile, recipients, staged.sources), details, evidence);
+      // Old checkpoints may contain text and attachment summaries now excluded by policy.
+      const context = !scope.text ? [] : restricted ? checkpoint.context.map(({ attachments: _, ...message }) => message) : checkpoint.context;
+      const wire = compactCaptureMessages(batchMessages(eligibleUnits, context, existing, warnings, profile, recipients, staged.sources), details, evidence);
       const messages = wire.messages;
       checkRequestAllowed();
       store.startAttempt(batch.id, hashInput({ planFingerprint, key, ...(details ? { details } : {}) }));

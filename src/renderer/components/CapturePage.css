@@ -62,3 +62,16 @@
 .capture-chunk-view article { border-bottom: 1px solid #e4ece6; padding: 12px 0; }
 .capture-chunk-view img { max-width: 100%; display: block; margin: 10px auto; border: 1px solid #dde6de; }
 @media (max-width: 1100px) { .capture-top-grid { grid-template-columns: 1fr; gap: 0; } .capture-card-heading { flex-wrap: wrap; } }
+
+.capture-scope, .capture-bulk {
+  min-width: 0; margin: 12px 0; padding: 12px 14px;
+  border: 1px solid #dbe7e0; border-radius: 12px;
+}
+.capture-scope legend { font-weight: 650; }
+.capture-scope summary { cursor: pointer; }
+.capture-rule, .capture-scope details > * + * { margin-block: 8px; }
+.capture-bulk .toolbar, .capture-rule .toolbar { flex-wrap: wrap; gap: 10px; }
+.capture-bulk progress { display: block; width: 100%; margin: 8px 0; accent-color: #24755b; }
+.capture-batch > input[type=checkbox] { width: 18px; height: 18px; flex: none; }
+.capture-batch > div:first-of-type { flex: 1; min-width: 0; }
+@media (max-width: 680px) { .capture-batch { flex-wrap: wrap; } }

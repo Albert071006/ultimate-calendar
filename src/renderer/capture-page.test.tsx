@@ -470,3 +470,33 @@ it.each(['qq', 'wechat'] as const)('links %s cleanup rules whenever local space 
   await screen.findByText('本机原文与附件');
   expect(screen.queryByRole('button', { name: '管理原文与附件自动清理规则' })).toBeNull();
 });
+
+it('confirms unknown retries and explicit rereads, and sends Shanghai date boundaries', async () => {
+  const f = fixture();
+  fireEvent.click(await screen.findByRole('button', { name: '分析批次' }));
+  fireEvent.change(screen.getByLabelText('开始日期（北京时间）'), { target: { value: '2026-12-01' } });
+  fireEvent.change(screen.getByLabelText('结束日期（北京时间）'), { target: { value: '2026-12-15' } });
+  await screen.findByRole('button', { name: '重试此批' });
+  fireEvent.click(screen.getByLabelText('全选本页'));
+  fireEvent.click(screen.getByText('重试所选'));
+  expect(screen.getByText(/已选 1 个批次.*重复费用/)).toBeTruthy();
+  expect(f.action).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('确认发送'));
+  await waitFor(() => expect(f.action).toHaveBeenCalledWith({ action: 'bulk-retry', batchIds: ['batch-1'], includeUncertain: true }));
+  await waitFor(() => expect(screen.queryByText('确认发送')).toBeNull());
+  fireEvent.click(screen.getByText('一键重试全部失败批次'));
+  expect(f.action).toHaveBeenLastCalledWith({ action: 'bulk-retry', from: '2026-12-01T00:00:00.000+08:00', to: '2026-12-15T23:59:59.999+08:00' });
+  await waitFor(() => expect((screen.getByText('一键重试全部失败批次') as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByLabelText('全选本页'));
+  fireEvent.click(screen.getByText('批量重读 / 重新分析所选…'));
+  expect(screen.getByText(/从头重读资料/)).toBeTruthy();
+  expect(f.action).toHaveBeenCalledTimes(2);
+});
+it('explains skipped files and sends only the individual attachment action', async () => {
+  const f = fixture({ config: CaptureConfigSchema.parse({ accountId: '10001', groupIds: ['g1'], analysisScope: { defaultRule: { mode: 'text-only' } } }) });
+  vi.mocked(f.api.captureMessages).mockResolvedValue({ ok: true, data: oldPage });
+  fireEvent.click(await screen.findByRole('button', { name: /旧账号附件.txt/ }));
+  expect(screen.getByText(/当前规则已跳过/)).toBeTruthy();
+  fireEvent.click(screen.getByText('单独发送分析'));
+  await waitFor(() => expect(f.action).toHaveBeenCalledWith({ action: 'analyze-attachment', attachmentId: 'old-attachment' }));
+});

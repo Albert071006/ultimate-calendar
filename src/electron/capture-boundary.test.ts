@@ -27,3 +27,12 @@ describe('QQ desktop boundary', () => {
     expect(chunks.ok).toBe(false); expect(JSON.stringify(chunks)).not.toContain('private');
   });
 });
+
+it('validates strict batch and attachment commands before dispatch', async () => {
+  const handlers = { captureAction: async () => ({ ok: true, data: snapshot() }) };
+  for (const input of [{ action: 'bulk-retry', batchIds: Array(501).fill('b') }, { action: 'bulk-reanalyze', batchIds: [] },
+    { action: 'bulk-reanalyze' }, { action: 'analyze-attachment' }, { action: 'analyze-attachment', attachmentId: 'a', locator: 'private' }])
+    expect((await dispatchRequest('captureAction', input, caller, caller, handlers)).ok).toBe(false);
+  for (const input of [{ action: 'bulk-retry' }, { action: 'bulk-reanalyze', batchIds: ['b'] }, { action: 'analyze-attachment', attachmentId: 'a' }])
+    expect((await dispatchRequest('captureAction', input, caller, caller, handlers)).ok).toBe(true);
+});

@@ -126,3 +126,119 @@ describe('automatic capture scheduling', () => {
     expect(f.store.stats()).toMatchObject({ pendingMessages: 0, pendingBatches: 0 });
   });
 });
+
+const noon = '2026-12-07T12:30:00+08:00';
+function seedBatch(f: ReturnType<typeof fixture>, id: string, status: 'pending' | 'failed' | 'uncertain' = 'failed') {
+  f.ingest(id, '请于明天交合成材料 ' + id);
+  const [batch] = f.store.sealBatches({ force: true });
+  if (status !== 'pending') f.store.failBatch(batch!.id, 'synthetic', status === 'uncertain');
+  return batch!.id;
+}
+it('filters inclusively across pages and pauses, drains and resumes only between paid batches', async () => {
+  const f = fixture(noon);
+  for (let i = 0; i < 7; i++) seedBatch(f, String(i));
+  const unknown = seedBatch(f, 'u', 'uncertain');
+  const filter = { accountId: '100', groupId: '200', status: 'failed' as const, from: noon, to: noon, limit: 2, offset: 1 };
+  expect(f.store.listBatches(filter)).toMatchObject({ total: 7, items: [expect.anything(), expect.anything()] });
+  expect(f.store.listBatchIds(filter)).toHaveLength(7);
+  expect(f.store.listBatchIds({ ...filter, groupId: 'other' })).toEqual([]);
+  f.service.action({ action: 'bulk-retry', groupId: '200', from: noon, to: noon });
+  f.service.action({ action: 'bulk-pause' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.service.snapshot().bulkQueue).toMatchObject({ completed: 1, remaining: 6, paused: true });
+  f.service.action({ action: 'bulk-resume' });
+  f.service.beginDrain();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.fetcher).toHaveBeenCalledTimes(2);
+  f.service.cancelDrain();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.service.snapshot().bulkQueue).toMatchObject({ completed: 7, remaining: 0, failed: 0 });
+  expect(f.store.batch(unknown)?.status).toBe('uncertain');
+});
+it('skips unsafe retries, deduplicates IDs and cancels without interrupting the current request', async () => {
+  const f = fixture(noon);
+  const a = seedBatch(f, 'a'), b = seedBatch(f, 'b'), u = seedBatch(f, 'u', 'uncertain'), p = seedBatch(f, 'p', 'pending');
+  f.service.action({ action: 'bulk-retry', batchIds: [u, p, a, a] });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.service.snapshot().bulkQueue).toMatchObject({ completed: 1, skipped: 2 });
+  f.service.action({ action: 'bulk-retry', batchIds: [a, u, b], includeUncertain: true });
+  f.service.action({ action: 'bulk-cancel' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.store.batch(u)?.status).toBe('applied');
+  expect(f.store.batch(b)?.status).toBe('failed');
+  expect(f.fetcher).toHaveBeenCalledTimes(2);
+  expect(f.service.snapshot().bulkQueue).toBeNull();
+});
+it('continues explicit reanalysis past deleted messages', async () => {
+  const f = fixture(noon);
+  const deleted = seedBatch(f, 'old');
+  f.store.cleanup({ accountId: '100', groupId: '200' });
+  const next = seedBatch(f, 'next');
+  f.service.action({ action: 'bulk-reanalyze', batchIds: [deleted, next] });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.service.snapshot().bulkQueue).toMatchObject({ completed: 1, failed: 1, remaining: 0 });
+  expect(f.fetcher).toHaveBeenCalledOnce();
+});
+it('leaves skipped files untouched and analyzes exactly one on demand with an independent checkpoint', async () => {
+  const f = fixture(noon);
+  f.store.saveConfig({ ...f.store.config(), analysisScope: { defaultRule: { mode: 'text-only' } } });
+  await f.service.start(); await vi.advanceTimersByTimeAsync(0);
+  const [id] = f.store.ingest([{ accountId: '100', groupId: '200', messageId: 'a', sentAt: noon, text: '明天提交合成作业',
+    attachments: ['first.pdf', 'second.pdf'].map(name => ({ kind: 'file' as const, name, locator: { data: { id: name } } })) }]).ids;
+  f.service.action({ action: 'analyze' }); await vi.advanceTimersByTimeAsync(0);
+  expect(f.downloader).not.toHaveBeenCalled();
+  expect(f.texts).toEqual(['明天提交合成作业']);
+  const [first, second] = f.store.attachments(id!);
+  expect(first?.locator).toBeTruthy();
+  const original = f.store.listBatches().items[0]!;
+  f.fetcher.mockImplementationOnce(async (_url, init) => {
+    const wire = JSON.parse(JSON.parse(String(init?.body)).messages[1].content[0].text);
+    f.texts.push(wire.units[0].text);
+    const candidate = { title: '提交合成文档', action: '提交合成文档', benefit: '', benefitKind: 'unknown', potentialBenefit: '',
+      conditions: [], uncertainties: [], sourceIds: [wire.units[0].id], sourceQuote: wire.units[0].text, deadline: null,
+      eventStart: null, eventEnd: null, location: '', temporalEvidence: [], relation: { kind: 'new', candidateId: null } };
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ candidates: [candidate] }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+  });
+  await f.service.action({ action: 'analyze-attachment', attachmentId: first!.id });
+  expect(f.repository.snapshot().candidates).toHaveLength(1);
+  expect(f.repository.snapshot().sources[0]?.captureRef?.attachmentId).toBe(first!.id);
+  const body = String(f.fetcher.mock.calls[1]![1]?.body);
+  expect(body).not.toContain('second.pdf');
+  expect(body).toContain('明天提交合成作业');
+  expect(f.downloader).toHaveBeenCalledOnce();
+  expect(f.texts).toEqual(['明天提交合成作业', '合成文档正文']);
+  expect(f.store.attachment(second!.id)?.status).toBe('pending');
+  expect(f.store.batch(original.id)?.attempts).toHaveLength(1);
+  f.store.replaceState(f.store.exportState().state);
+  expect(f.store.listBatches().total).toBe(2);
+});
+it('does not send disabled text via context, recipient annotations or empty batches', async () => {
+  const f = fixture(noon);
+  f.store.saveConfig({ ...f.store.config(), analysisScope: { defaultRule: { mode: 'custom', text: false } } });
+  f.ingest('a', 'excluded-private-text');
+  f.service.action({ action: 'analyze' }); await vi.advanceTimersByTimeAsync(0);
+  expect(f.store.listBatches().items[0]?.status).toBe('applied');
+  expect(f.getApiKey).not.toHaveBeenCalled();
+  const [id] = f.store.ingest([{ accountId: '100', groupId: '200', messageId: 'b', sentAt: noon, text: 'excluded-private-text',
+    attachments: [{ kind: 'file', name: 'test.pdf' }] }]).ids;
+  f.store.saveExtraction(f.store.attachments(id!)[0]!.id, { extractorVersion: 'test', chunks: [
+    { ordinal: 0, location: '正文', text: '请交合成作业', imageDataUrl: null, error: null, status: 'ready' }] });
+  f.service.action({ action: 'analyze' }); await vi.advanceTimersByTimeAsync(0);
+  expect(f.texts).toEqual(['请交合成作业']);
+  expect(String(f.fetcher.mock.calls[0]?.[1]?.body)).not.toContain('excluded-private-text');
+});
+
+it('rejects unavailable, foreign and unreadable attachments without paying', async () => {
+  const f = fixture(noon);
+  for (const [accountId, kind] of [['100', 'voice'], ['100', 'video'], ['200', 'file'], ['100', 'file']] as const) {
+    f.store.saveConfig({ ...f.store.config(), accountId });
+    const [id] = f.store.ingest([{ accountId, groupId: '200', messageId: kind, sentAt: noon, text: '本条不发送',
+      attachments: [{ kind, name: 'synthetic.pdf' }] }]).ids;
+    const attachmentId = f.store.attachments(id!)[0]!.id;
+    f.store.saveConfig({ ...f.store.config(), accountId: '100' });
+    await expect(f.service.action({ action: 'analyze-attachment', attachmentId })).rejects.toThrow();
+  }
+  expect(f.fetcher).not.toHaveBeenCalled();
+  expect(f.store.listBatches({ accountId: '100' }).items).toMatchObject([{ status: 'failed', singleAttachment: true }]);
+});

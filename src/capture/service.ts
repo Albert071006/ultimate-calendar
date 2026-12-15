@@ -1,3 +1,5 @@
+import { CaptureActionSchema } from '../shared/capture-api';
+import { allowsCaptureAttachment, resolveCaptureScope } from '../shared/capture';
 import { z } from 'zod';
 import { CaptureConfigSchema, CaptureSnapshotSchema, capturePlatformLabel, deepSeekOffPeakDelayMs, isDeepSeekPeakTime, type CapturePlatform } from '../shared/capture';
 import { ImageDataUrlSchema } from '../shared/contracts';
@@ -93,9 +95,44 @@ export function createCaptureService(options: {
   let lastWechatMediaRetry = 0;
   let lastPeakMediaRetry = 0;
   let groupNames = new Map<string, string>(); let connectPromise: Promise<z.infer<typeof CaptureSnapshotSchema>> | null = null;
+  type Progress = NonNullable<z.infer<typeof CaptureSnapshotSchema>['bulkQueue']>;
+  type Queue = { progress: Progress; ids: string[]; accountId: string; includeUncertain: boolean };
+  let queue: Queue | null = null;
+  function finishItem(q: Queue, outcome: 'completed' | 'failed' | 'skipped') {
+    q.progress[outcome]++;
+    q.progress.remaining--;
+    emit();
+  }
+  function canQueue(value: ReturnType<typeof store.batch>, retry: boolean, includeUncertain: boolean) {
+    if (!value) return false;
+    return retry ? value.status === 'failed' || includeUncertain && value.status === 'uncertain'
+      : !['preparing', 'requesting', 'result-ready'].includes(value.status);
+  }
+  function claimNext(q: Queue) {
+    while (q.progress.remaining && !q.progress.paused && !draining) {
+      const id = q.ids[q.ids.length - q.progress.remaining]!;
+      const value = store.batch(id);
+      const retry = q.progress.kind === 'retry';
+      if (!value || value.accountId !== q.accountId || !store.config().groupIds.includes(value.groupId) ||
+          !canQueue(value, retry, q.includeUncertain)) {
+        finishItem(q, 'skipped');
+        continue;
+      }
+      try {
+        if (retry) store.retryBatch(id);
+        else store.reanalyzeBatch(id, nowInstant(), true);
+        const claimed = store.claimBatch(nowInstant(), { batchId: id });
+        if (claimed) return claimed;
+      } catch {
+        error = '批次无法重试，原文或附件可能已清理。';
+      }
+      finishItem(q, 'failed');
+    }
+    return null;
+  }
   function snapshot() {
     const state = health?.state, config = store.config();
-    return CaptureSnapshotSchema.parse({ platform, config,
+    return CaptureSnapshotSchema.parse({ platform, config, bulkQueue: queue?.progress ?? null,
       ...(platform === 'wechat' && !config.accountId && health?.accountCandidates?.length ? { accountCandidates: health.accountCandidates } : {}),
       connection: state === 'online' ? 'online' : state === 'account-mismatch' ? 'account-changed' : state === 'connecting' ? 'connecting' : state === 'error' ? 'error' : 'disconnected', accountLabel: health?.maskedAccount ?? null, accountName: health?.nickname ?? null, error: (error ?? health?.error)?.replaceAll('QQ', platformName) ?? null, lastReceivedAt, credentialConfigured: platform === 'wechat' ? !!health?.online : options.credentials.status().configured, analysisWaitingForKey: !!store.credentialPause(), stats: store.stats(), coverage: store.listCoverage(config.accountId ?? undefined).filter(item => config.groupIds.includes(item.groupId)) });
   }
@@ -147,7 +184,7 @@ export function createCaptureService(options: {
     })();
     try { return await connectPromise; } finally {
       connectPromise = null;
-      if (manualAnalyzeRequested || manualBatchIds.size) void tick();
+      if (manualAnalyzeRequested || manualBatchIds.size || queue?.progress.remaining && !queue.progress.paused) void tick();
     }
   }
   async function getGroups() {
@@ -164,6 +201,7 @@ export function createCaptureService(options: {
     if (next.groupIds.some(id => !previous.groupIds.includes(id))) {
       const groups = await getGroups(); if (next.groupIds.some(id => !groups.some(g => g.id === id))) throw new WorkflowError('VALIDATION', '所选群不属于当前在线账号，请刷新群列表');
     }
+    if (next.accountId !== previous.accountId) queue = null;
     store.saveConfig(next);
     if (!next.analysisEnabled || next.accountId !== previous.accountId) clearManualAnalysis();
     if (intent.analysisIntent || next.analysisEnabled !== previous.analysisEnabled || bridgeChanged || next.accountId !== previous.accountId) store.clearCredentialPause();
@@ -279,10 +317,10 @@ export function createCaptureService(options: {
   function remember(message: StoredCaptureMessage) {
     bridge?.rememberMessage({ self_id: message.accountId, group_id: message.groupId, message_type: 'group', message_id: message.sourceMessageId ?? message.messageId, time: Date.parse(message.sentAt) / 1000, message: message.segments });
   }
-  async function processAttachment(message: StoredCaptureMessage, a: StoredCaptureAttachment) {
+  async function processAttachment(message: StoredCaptureMessage, a: StoredCaptureAttachment, explicit = false) {
     if (a.status === 'ready' || a.status === 'deleted') return;
     if (platform === 'wechat' && (a.kind === 'image' || a.kind === 'file') &&
-        a.retryable && !a.hash && wechatAttachmentRetryExpired(message.sentAt)) return;
+        !explicit && a.retryable && !a.hash && wechatAttachmentRetryExpired(message.sentAt)) return;
     if (!permitted(message.accountId, message.groupId, false)) throw new WorkflowError('CANCELLED', '来源群已取消选择，已停止附件处理');
     if (['voice', 'video'].includes(a.kind)) { store.setAttachmentStatus(a.id, 'unsupported', a.kind === 'voice' ? '语音不自动分析，请手动查看' : '视频不自动分析，请手动查看'); return; }
     if (a.size && a.size > 25 * 1024 * 1024) { store.setAttachmentStatus(a.id, 'too-large', '文件超过 25 MB 自动处理限额，请手动查看'); return; }
@@ -337,25 +375,42 @@ export function createCaptureService(options: {
     offPeakWakeAt = wakeAt;
     offPeakWake = delay ? setTimeout(() => { offPeakWake = null; offPeakWakeAt = 0; void tick(); }, delay) : null;
   }
-  async function tick() {
-    if (draining || running || stopped || suspended || connectPromise) return;
+  async function analyzeAttachment(id: string) {
+    const item = store.attachment(id);
+    const owner = item && store.message(item.messageId);
+    if (!item || !owner || owner.deleted || item.status === 'deleted' || ['voice', 'video'].includes(item.kind)
+        || !permitted(owner.accountId, owner.groupId, false) || isAddressedElsewhere(owner))
+      throw new WorkflowError('VALIDATION', '附件不可用，请核对账号、所选群和原消息');
+    if (!store.config().analysisEnabled || store.credentialPause()) throw new WorkflowError('VALIDATION', '请先恢复分析并配置有效密钥');
+    if (running || draining || connectPromise) throw new WorkflowError('CONFLICT', '正在处理其他请求，请稍后再试');
+    const job = store.createAttachmentBatch(item);
+    await tick(job.id);
+    const result = store.batch(job.id);
+    if (result?.status !== 'applied') throw new WorkflowError('VALIDATION', result?.error || '附件分析未完成，请查看批次状态');
+    return snapshot();
+  }
+  async function tick(target?: string) {
+    if (draining || running || stopped || suspended || connectPromise || store.credentialPause()) return;
     scheduleOffPeakWake();
     const config = store.config(); if (!config.analysisEnabled) return;
     running = true;
     const generation = manualGeneration;
     try {
       const at = nowInstant();
-      const force = manualAnalyzeRequested;
-      store.sealBatches({ force, now: at });
+      const force = !target && manualAnalyzeRequested;
+      if (!target) store.sealBatches({ force, now: at });
       // Keep the override for the batches in this manual run, including unfinished slices.
       if (force) { manualThrough = at; manualAnalyzeRequested = false; }
-      for (let n = 0; n < 5 && !draining && !stopped && !suspended && store.config().analysisEnabled; n++) {
+      for (let n = 0; !draining && !stopped && !suspended && store.config().analysisEnabled; n++) {
+        const active: Queue | null = !target && queue?.progress.remaining && !queue.progress.paused ? queue : null;
+        if (!active && n >= (target ? 1 : 5)) break;
         // Messages that arrived during the previous AI request can join the next turn.
-        if (n > 0) store.sealBatches();
+        if (n > 0 && !queue?.progress.remaining) store.sealBatches();
         const claimAt = nowInstant();
         const peak = paidAnalysisPaused();
-        let batch = null;
-        for (const batchId of manualBatchIds) {
+        let batch = target ? store.claimBatch(claimAt, { batchId: target }) : active ? claimNext(active) : null;
+        if ((target || active) && !batch) break;
+        if (!batch) for (const batchId of manualBatchIds) {
           batch = store.claimBatch(claimAt, { batchId });
           if (batch) break;
           manualBatchIds.delete(batchId);
@@ -366,16 +421,21 @@ export function createCaptureService(options: {
         }
         batch ??= store.claimBatch(claimAt, { resultReadyOnly: peak });
         if (!batch) { manualThrough = undefined; break; }
-        const manual = manualBatchIds.has(batch.id) || !!manualThrough && Date.parse(batch.createdAt) <= Date.parse(manualThrough);
+        const manual = !!active || !!target || manualBatchIds.has(batch.id) || !!manualThrough && Date.parse(batch.createdAt) <= Date.parse(manualThrough);
         emit();
         let requestCredentialGeneration = credentialGeneration;
         try {
           if (!batch.result) for (const m of store.batchMessages(batch.id).filter(message => !isAddressedElsewhere(message))) for (const a of store.attachments(m.id)) {
             if (!store.config().analysisEnabled || stopped || suspended) throw new WorkflowError('CANCELLED', '分析已暂停');
-            await processAttachment(m, a);
+            if (batch.singleAttachmentId ? batch.singleAttachmentId !== a.id : !allowsCaptureAttachment(resolveCaptureScope(store.config(), m.groupId), a)) continue;
+            await processAttachment(m, a, !!batch.singleAttachmentId);
+            if (batch.singleAttachmentId) {
+              const result = store.attachment(a.id);
+              if (result?.status !== 'ready') throw new WorkflowError('VALIDATION', result?.error || '附件读取失败，请先下载后重试');
+            }
           }
-          if (platform === 'wechat' && !batch.result) {
-            const unfinished = store.batchMessages(batch.id).filter(message => !isAddressedElsewhere(message)).flatMap(message => store.attachments(message.id)).filter(item => ['image', 'file'].includes(item.kind) && item.status !== 'ready');
+          if (platform === 'wechat' && !batch.result && !batch.singleAttachmentId) {
+            const unfinished = store.batchMessages(batch.id).filter(message => !isAddressedElsewhere(message)).flatMap(message => store.attachments(message.id)).filter(item => allowsCaptureAttachment(resolveCaptureScope(store.config(), batch.groupId), item) && ['image', 'file'].includes(item.kind) && item.status !== 'ready');
             if (unfinished.length) {
               const unreadMessages = [...new Set(unfinished.map(item => item.messageId))].map(messageId => {
                 const items = unfinished.filter(item => item.messageId === messageId), retryable = items.every(item => item.retryable === true);
@@ -387,12 +447,12 @@ export function createCaptureService(options: {
               emit(); continue;
             }
           }
-          await analyzeCapture({ store, repository: options.repository, batch: store.batch(batch.id)!, requestBudget: 1, getApiKey: async () => {
+          await analyzeCapture({ store, repository: options.repository, batch: store.batch(batch.id)!, requestBudget: active || target ? Infinity : 1, getApiKey: async () => {
             const key = await options.getApiKey(); requestCredentialGeneration = credentialGeneration; return key;
           }, refreshModelSettings: options.refreshModelSettings, getPriceQuote: options.getPriceQuote, getModelInputModalities: options.getModelInputModalities, runModel: options.runModel, afterRequest: () => {
             options.afterModelRequest?.();
             // Queue notices collected during this request before the partial batch yields its turn.
-            store.sealBatches();
+            if (!target) store.sealBatches();
           }, onProgress: options.onPlannerChanged, fetch: options.fetch, canContinue: () => permitted(batch.accountId, batch.groupId, false) && store.config().analysisEnabled,
             canStartRequest: () => manual || !paidAnalysisPaused() });
           // Partial commits already notify through onProgress; a yield alone changes no planner data.
@@ -417,15 +477,18 @@ export function createCaptureService(options: {
             break;
           }
           if (cause instanceof WorkflowError && ['BALANCE', 'RATE_LIMIT'].includes(cause.code)) { error = message; store.clearCredentialPause(); store.saveConfig({ ...store.config(), analysisEnabled: false }); break; }
+        } finally {
+          if (active) finishItem(active, store.batch(batch.id)?.status === 'applied' ? 'completed' : 'failed');
         }
         emit();
+        if (active && (queue !== active || active.progress.paused || !active.progress.remaining)) break;
       }
-      if (!draining && paidAnalysisPaused() && store.config().analysisEnabled && generation === manualGeneration && !stopped && !suspended) {
+      if (!target && !draining && paidAnalysisPaused() && store.config().analysisEnabled && generation === manualGeneration && !stopped && !suspended) {
         const retryMedia = platform === 'wechat' && !!health?.online && Date.now() - lastPeakMediaRetry >= 120_000;
         if (retryMedia) lastPeakMediaRetry = Date.now();
         for (const { message, attachment } of store.pendingAttachmentReads(!!health?.online, retryMedia)) {
           if (draining || generation !== manualGeneration || !store.config().analysisEnabled || !paidAnalysisPaused() || stopped || suspended) break;
-          if (permitted(message.accountId, message.groupId, false)) await processAttachment(message, attachment);
+          if (permitted(message.accountId, message.groupId, false) && allowsCaptureAttachment(resolveCaptureScope(store.config(), message.groupId), attachment)) await processAttachment(message, attachment);
         }
       }
     } catch { error = 'QQ 分析队列暂时无法更新，请检查本地存储后再试'; }
@@ -475,9 +538,36 @@ export function createCaptureService(options: {
     },
     stop() { stopped = true; suspended = true; ++connectionGeneration; clearManualAnalysis(); if (timer) clearInterval(timer); timer = null; if (offPeakWake) clearTimeout(offPeakWake); offPeakWake = null; offPeakWakeAt = 0; if (notifyTimer) clearTimeout(notifyTimer); notifyTimer = null; bridge?.stop(); },
     busy: () => running || historyRunning || !!connectPromise,
-    suspendForRestore() { if (running || historyRunning || connectPromise) throw new WorkflowError('CONFLICT', 'QQ 正在处理消息，请稍后恢复'); suspended = true; ++connectionGeneration; bridge?.stop(); health = null; },
+    suspendForRestore() { if (running || historyRunning || connectPromise) throw new WorkflowError('CONFLICT', 'QQ 正在处理消息，请稍后恢复'); suspended = true; queue = null; ++connectionGeneration; bridge?.stop(); health = null; },
     async resume() { suspended = false; emit(); if (store.config().enabled) await connect(); },
-    action(request: { action: 'analyze' | 'backfill' | 'retry' | 'reanalyze' | 'disconnect' | 'pause-analysis'; batchId?: string }) {
+    action(input: z.input<typeof CaptureActionSchema>) {
+      const request = CaptureActionSchema.parse(input);
+      if (request.action === 'analyze-attachment') return analyzeAttachment(request.attachmentId);
+      if (request.action === 'bulk-cancel') { queue = null; emit(); return snapshot(); }
+      if (request.action === 'bulk-pause' || request.action === 'bulk-resume') {
+        if (!queue?.progress.remaining) return snapshot();
+        queue.progress.paused = request.action === 'bulk-pause';
+        if (request.action === 'bulk-resume') { ++manualGeneration; void tick(); }
+        emit(); return snapshot();
+      }
+      if (request.action === 'bulk-retry' || request.action === 'bulk-reanalyze') {
+        const { accountId, analysisEnabled } = store.config();
+        if (!accountId || !analysisEnabled || store.credentialPause()) throw new WorkflowError('VALIDATION', '请先绑定账号并恢复分析');
+        if (queue?.progress.remaining || draining) throw new WorkflowError('CONFLICT', '请等待当前队列结束或先取消队列');
+        const retry = request.action === 'bulk-retry';
+        const includeUncertain = retry && request.includeUncertain;
+        const requested = [...new Set(request.batchIds ?? (retry ? store.listBatchIds({ accountId, groupId: request.groupId,
+          from: request.from, to: request.to, status: includeUncertain ? undefined : 'failed' })
+          .filter(item => item.status === 'failed' || includeUncertain && item.status === 'uncertain').map(item => item.id) : []))];
+        // Snapshot eligibility as well as rechecking at claim time. An in-flight job
+        // must never become a new paid retry just because it failed while waiting.
+        const ids = request.batchIds ? requested.filter(id => canQueue(store.batch(id), retry, includeUncertain)) : requested;
+        queue = { ids, accountId, includeUncertain, progress: { kind: retry ? 'retry' : 'reanalyze', paused: false,
+          total: requested.length, completed: 0, failed: 0, skipped: requested.length - ids.length, remaining: ids.length } };
+        error = null;
+        if (ids.length) { ++manualGeneration; void tick(); }
+        emit(); return snapshot();
+      }
       if (request.action === 'pause-analysis') {
         store.clearCredentialPause(); store.saveConfig({ ...store.config(), analysisEnabled: false });
         clearManualAnalysis();
@@ -485,6 +575,7 @@ export function createCaptureService(options: {
       }
       if (request.action === 'disconnect') {
         if (running || historyRunning || connectPromise) throw new WorkflowError('CONFLICT', '当前采集或分析仍在处理，请暂停并等待后再解除绑定');
+        queue = null;
         store.clearCredentialPause(); store.saveConfig({ ...store.config(), accountId: null, groupIds: [], enabled: false, analysisEnabled: false });
         clearManualAnalysis();
         ++connectionGeneration; bridge?.stop(); bridge = null; health = null; error = null; lastReceivedAt = null; groupNames.clear();
@@ -495,7 +586,7 @@ export function createCaptureService(options: {
       else {
         if (!store.config().analysisEnabled) throw new WorkflowError('VALIDATION', '分析已暂停，请先恢复自动分析');
         if (request.action === 'analyze') manualAnalyzeRequested = true;
-        else {
+        else if ('batchId' in request) {
           const batch = request.action === 'retry' ? store.retryBatch(request.batchId!) : store.reanalyzeBatch(request.batchId!);
           manualBatchIds.add(batch.id);
         }

@@ -34,7 +34,41 @@ export const LoopbackEndpointSchema = z.string().max(2000).refine(value => {
       && !url.username && !url.password && !url.search && !url.hash;
   } catch { return false; }
 }, 'QQ 桥接地址必须是本机回环地址，且不能含凭据或查询参数');
+export const BatchStatusSchema = z.enum(['pending', 'preparing', 'requesting', 'uncertain', 'result-ready', 'applied', 'failed']);
+
+export const CaptureScopeRuleSchema = z.strictObject({
+  mode: z.enum(['all', 'text-only', 'custom']).default('all'),
+  text: z.boolean().default(true), image: z.boolean().default(true), pdf: z.boolean().default(true),
+  word: z.boolean().default(true), excel: z.boolean().default(true),
+});
+export const CaptureAnalysisScopeSchema = z.strictObject({
+  defaultRule: CaptureScopeRuleSchema.default(() => CaptureScopeRuleSchema.parse({})),
+  groupOverrides: z.record(IdSchema, CaptureScopeRuleSchema).default({}),
+});
+export function resolveCaptureScope(config: CaptureConfig, groupId: string) {
+  const scope = config.analysisScope;
+  const rule = scope && Object.hasOwn(scope.groupOverrides, groupId) ? scope.groupOverrides[groupId] : scope?.defaultRule;
+  const all = !rule || rule.mode === 'all';
+  const custom = rule?.mode === 'custom' ? rule : undefined;
+  return { text: custom?.text ?? true, image: custom?.image ?? all, pdf: custom?.pdf ?? all,
+    word: custom?.word ?? all, excel: custom?.excel ?? all };
+}
+export function classifyCaptureAttachment({ kind, name }: { kind: string; name: string }): 'image' | 'pdf' | 'word' | 'excel' | 'other' {
+  if (kind === 'image') return 'image';
+  if (kind === 'file') {
+    if (/\.pdf$/i.test(name)) return 'pdf';
+    if (/\.docx?$/i.test(name)) return 'word';
+    if (/\.(xlsx?|csv)$/i.test(name)) return 'excel';
+  }
+  return 'other';
+}
+export function allowsCaptureAttachment(scope: ReturnType<typeof resolveCaptureScope>, attachment: { kind: string; name: string }) {
+  const type = classifyCaptureAttachment(attachment);
+  return type === 'other' ? Object.values(scope).every(Boolean) : scope[type];
+}
+
 export const CaptureConfigSchema = z.strictObject({
+  analysisScope: CaptureAnalysisScopeSchema.optional(),
   platform: CapturePlatformSchema.optional(),
   enabled: z.boolean().default(false), analysisEnabled: z.boolean().default(true),
   accountId: IdSchema.nullable().default(null), groupIds: z.array(IdSchema).max(100).default([]),
@@ -52,6 +86,7 @@ export const CaptureConfigSchema = z.strictObject({
 export type CaptureConfig = z.infer<typeof CaptureConfigSchema>;
 
 export const CapturePageRequestSchema = z.strictObject({
+  status: BatchStatusSchema.optional(), from: InstantSchema.optional(), to: InstantSchema.optional(),
   accountId: IdSchema.optional(), groupId: IdSchema.optional(), messageId: IdSchema.optional(),
   offset: z.number().int().nonnegative().max(10_000_000).default(0),
   limit: z.number().int().min(1).max(100).default(30),
@@ -72,9 +107,9 @@ export const CaptureMessageViewSchema = z.strictObject({
   changed: z.boolean(), deleted: z.boolean(), attachments: z.array(AttachmentSummarySchema).max(100),
 });
 export type CaptureMessageView = z.infer<typeof CaptureMessageViewSchema>;
-export const BatchStatusSchema = z.enum(['pending', 'preparing', 'requesting', 'uncertain', 'result-ready', 'applied', 'failed']);
 export type BatchStatus = z.infer<typeof BatchStatusSchema>;
 export const CaptureBatchViewSchema = z.strictObject({
+  singleAttachment: z.literal(true).optional(),
   platform: CapturePlatformSchema.optional(),
   id: IdSchema, operationId: IdSchema, accountId: IdSchema, groupId: IdSchema,
   status: BatchStatusSchema, createdAt: InstantSchema, updatedAt: InstantSchema,
@@ -111,6 +146,11 @@ export const CaptureAccountCandidateSchema = z.strictObject({
 export type CaptureAccountCandidate = z.infer<typeof CaptureAccountCandidateSchema>;
 
 export const CaptureSnapshotSchema = z.strictObject({
+  bulkQueue: z.strictObject({
+    kind: z.enum(['retry', 'reanalyze']), paused: z.boolean(),
+    total: z.number().int().nonnegative(), completed: z.number().int().nonnegative(),
+    failed: z.number().int().nonnegative(), skipped: z.number().int().nonnegative(), remaining: z.number().int().nonnegative(),
+  }).nullable().optional(),
   accountCandidates: z.array(CaptureAccountCandidateSchema).max(20).optional(),
   platform: CapturePlatformSchema.optional(),
   cloudKeySync: z.strictObject({

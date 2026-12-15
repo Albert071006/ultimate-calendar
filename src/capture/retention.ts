@@ -28,6 +28,11 @@ export interface AttachmentRetentionPlan {
 }
 function protectedBatchIds(db: DatabaseSync, now: number) {
   const protectedMessages = new Set<string>();
+  // Single-attachment jobs share the original message without taking its unique batch membership.
+  for (const row of db.prepare(`SELECT json_extract(payload,'$.messageIds[0]') AS id FROM capture_batches
+    WHERE status!='applied' AND json_extract(payload,'$.singleAttachmentId') IS NOT NULL`).iterate()) {
+    protectedMessages.add(String(row.id));
+  }
   const hasPlanner = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'").get();
   if (hasPlanner) {
     // Keep originals while someone still needs to judge or act on them. A shared batch is

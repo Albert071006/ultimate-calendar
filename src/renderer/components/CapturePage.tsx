@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ApiResult, Source } from '../../shared/contracts';
-import { CaptureConfigSchema, isDeepSeekPeakTime, type AttachmentSummary, type CaptureBatchView, type CaptureConfig, type CaptureGroup, type CaptureMessageView, type CaptureSnapshot } from '../../shared/capture';
+import { CaptureAnalysisScopeSchema, allowsCaptureAttachment, resolveCaptureScope, type BatchStatus, CaptureConfigSchema, isDeepSeekPeakTime, type AttachmentSummary, type CaptureBatchView, type CaptureConfig, type CaptureGroup, type CaptureMessageView, type CaptureSnapshot } from '../../shared/capture';
 import type { CaptureDesktopAPI } from '../../shared/capture-api';
 import type { PlannerUI } from '../hooks/usePlanner';
 import { useAccount } from '../hooks/useAccount';
@@ -12,6 +12,17 @@ import './CapturePage.css';
 
 type Page<T> = { items: T[]; total: number; offset: number; limit: number };
 type Chunks = Extract<Awaited<ReturnType<CaptureDesktopAPI['captureChunks']>>, { ok: true }>['data'];
+type Scope = NonNullable<CaptureConfig['analysisScope']>;
+type Action = Parameters<CaptureDesktopAPI['captureAction']>[0];
+function ScopeRule({ label, rule, change }: { label: string; rule: Scope['defaultRule']; change(value: Scope['defaultRule']): void }) {
+  return <div className="capture-rule">
+    <label>{label}<select value={rule.mode} onChange={event => change({ ...rule, mode: event.target.value as typeof rule.mode })}>
+      <option value="all">全部允许</option><option value="text-only">仅文字</option><option value="custom">自定义</option>
+    </select></label>
+    {rule.mode === 'custom' && <div className="toolbar">{([['text', '文字'], ['image', '图片'], ['pdf', 'PDF'], ['word', 'Word'], ['excel', 'Excel']] as const).map(([key, title]) =>
+      <label className="check" key={key}><input type="checkbox" checked={rule[key]} onChange={event => change({ ...rule, [key]: event.target.checked })} />{title}</label>)}</div>}
+  </div>;
+}
 const batchLabels = { pending: '等待分析', preparing: '准备资料', requesting: 'AI 分析中', uncertain: '响应未知 · 需确认', 'result-ready': '等待保存候选', applied: '已整理', failed: '分析失败' };
 const attachmentLabels = { pending: '等待读取', downloading: '下载中', extracting: '提取正文', ready: '正文已提取', unsupported: '需手动查看', failed: '读取失败', 'too-large': '超过处理限额', encrypted: '文件已加密', deleted: '原附件已清理' };
 const coverageLabels = { 'not-started': '尚未补采', fetching: '正在补采', complete: '已取得目标范围', partial: '覆盖不完整', failed: '补采失败' };
@@ -43,6 +54,11 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
   const token = useRef<HTMLInputElement>(null);
   const [groups, setGroups] = useState<CaptureGroup[]>([]), [chosen, setChosen] = useState<string[]>([]), [search, setSearch] = useState('');
   const [tab, setTab] = useState<'messages' | 'batches' | 'history'>('messages'), [groupFilter, setGroupFilter] = useState('');
+  const [status, setStatus] = useState<BatchStatus | ''>('');
+  const [start, setStart] = useState(''), [end, setEnd] = useState('');
+  const dates = { ...(start && { from: start + 'T00:00:00.000+08:00' }), ...(end && { to: end + 'T23:59:59.999+08:00' }) };
+  const [selected, setSelected] = useState<string[]>([]);
+  const [confirmBulk, setConfirmBulk] = useState<Extract<Action, { action: 'bulk-retry' | 'bulk-reanalyze' }> | null>(null);
   const [batchMessageId, setBatchMessageId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Page<CaptureMessageView>>(emptyPage), [batches, setBatches] = useState<Page<CaptureBatchView>>(emptyPage);
   const [messagesOwner, setMessagesOwner] = useState<string | null>(null), [batchesOwner, setBatchesOwner] = useState<string | null>(null);
@@ -113,8 +129,9 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
   }, [candidateIdsKey]);
   const recordAccount = focusedReference?.accountId ?? configuredAccount ?? null;
   const messageScope = recordAccount ? JSON.stringify([recordAccount, groupFilter, focusedReference?.messageId ?? null, offset]) : null;
-  const batchScope = recordAccount ? JSON.stringify([recordAccount, groupFilter, batchMessageId, offset]) : null;
+  const batchScope = recordAccount ? JSON.stringify([recordAccount, groupFilter, batchMessageId, offset, status, start, end]) : null;
   const visibleMessages = messageScope && messagesOwner === messageScope ? messages : emptyPage<CaptureMessageView>();
+  useEffect(() => { setSelected([]); setConfirmBulk(null); }, [batchScope, tab]);
   const visibleBatches = batchScope && batchesOwner === batchScope ? batches : emptyPage<CaptureBatchView>();
   const chosenKey = snapshot?.config.groupIds.join('\0');
   useEffect(() => { setChosen(snapshot?.config.groupIds ?? []); }, [configuredAccount, chosenKey]);
@@ -145,7 +162,7 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
       const options = { accountId: recordAccount, ...(groupFilter ? { groupId: groupFilter } : {}), ...(messageId ? { messageId } : {}), offset, limit: 30 };
       const job = tab === 'messages' ? api.captureMessages(options).then(result => {
         if (alive) { if (result.ok) { setMessages(result.data); setMessagesOwner(messageScope); } else setError(result.error.message); }
-      }) : api.captureBatches(options).then(result => {
+      }) : api.captureBatches({ ...options, ...dates, ...(status && { status }) }).then(result => {
         if (alive) { if (result.ok) { setBatches(result.data); setBatchesOwner(batchScope); } else setError(result.error.message); }
       });
       void job.catch(() => { if (alive) setError('记录加载失败，请重试。'); });
@@ -236,6 +253,25 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
   const analysisPausedReason = !snapshot.config.analysisEnabled && !(wechat && snapshot.connection === 'error') ? snapshot.error : null;
   const peakPaused = snapshot.config.analysisEnabled && snapshot.config.offPeakOnly && isDeepSeekPeakTime(Date.now());
   const batchWait = snapshot.config.batchWaitSeconds;
+  const scope = snapshot.config.analysisScope ?? CaptureAnalysisScopeSchema.parse({});
+  const saveScope = (change: Partial<Scope>) => void configure({ analysisScope: { ...scope, ...change } }, 'AI 分析范围已保存。');
+  const override = (id: string, rule?: Scope['defaultRule']) => {
+    const groupOverrides = { ...scope.groupOverrides };
+    if (rule) groupOverrides[id] = rule;
+    else delete groupOverrides[id];
+    saveScope({ groupOverrides });
+  };
+  const progress = snapshot.bulkQueue;
+  const locked = busy || !!progress?.remaining || !snapshot.config.analysisEnabled || !configuredAccount || recordAccount !== configuredAccount;
+  const chosenBatches = visibleBatches.items.filter(item => selected.includes(item.id));
+  const sendBulk = (input: Action) => void requestSnapshot(() => api.captureAction(input), () => { setConfirmBulk(null); setSelected([]); });
+  const startSelected = (reanalyze: boolean) => {
+    const batchIds = chosenBatches.map(item => item.id);
+    if (reanalyze) setConfirmBulk({ action: 'bulk-reanalyze', batchIds });
+    else if (chosenBatches.some(item => item.status === 'uncertain')) setConfirmBulk({ action: 'bulk-retry', batchIds, includeUncertain: true });
+    else sendBulk({ action: 'bulk-retry', batchIds });
+  };
+  const excluded = attachment && attachmentMessage && !allowsCaptureAttachment(resolveCaptureScope(snapshot.config, attachmentMessage.groupId), attachment);
 
   return <div className="capture-page">
     <div className="a2-me-h"><h2 title="每群每 2 分钟整理一次，提取要做的事、收益和时间，进入待判断后由你决定。">{wechat ? '微信采集' : 'QQ 采集'}</h2>
@@ -306,6 +342,21 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
         </div>
         <label className="check capture-off-peak"><input type="checkbox" disabled={busy} checked={snapshot.config.offPeakOnly} onChange={event => void configure({ offPeakOnly: event.target.checked }, '自动分析时段已保存。')} />仅在空闲半价时段自动分析</label>
         <p className="fine-print">避开工作日 9:00–12:00、14:00–18:00 双倍高峰价（北京时间）。期间照常收集消息，随时可点「立即分析」。</p>
+        <fieldset className="capture-scope" disabled={busy}>
+          <legend>AI 分析范围</legend>
+          <ScopeRule label="全局规则" rule={scope.defaultRule} change={defaultRule => saveScope({ defaultRule })} />
+          <p className="hint">勾选的类型会发送给 AI。关闭的附件仍保留在消息中，可单独发送。仅文字或关闭任一类型后，未列出的附件也会跳过。</p>
+          <details><summary>按群单独设置（{Object.keys(scope.groupOverrides).length}）</summary>
+            <label>添加独立规则<select value="" onChange={event => override(event.target.value, scope.defaultRule)}>
+              <option value="" disabled>选择已收集的群</option>
+              {snapshot.config.groupIds.filter(id => !Object.hasOwn(scope.groupOverrides, id)).map(id => <option key={id} value={id}>{nameOf(id)}</option>)}
+            </select></label>
+            {Object.entries(scope.groupOverrides).map(([id, rule]) => <div key={id}>
+              <ScopeRule label={nameOf(id)} rule={rule} change={value => override(id, value)} />
+              <button onClick={() => override(id)}>恢复跟随全局</button>
+            </div>)}
+          </details>
+        </fieldset>
         <div className="capture-stats">
           <div><strong>{snapshot.stats.messages}</strong><span>已收消息</span></div>
           <div><strong>{snapshot.stats.pendingBatches}</strong><span>待处理批次</span>
@@ -321,6 +372,30 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
       <div className="capture-card-heading"><div className="tabs">{([['messages', '消息原文'], ['batches', '分析批次'], ['history', '历史覆盖']] as const).map(([id, label]) => <button key={id} className={tab === id ? 'selected' : ''} onClick={() => { setTab(id); setBatchMessageId(null); setOffset(0); }}>{label}</button>)}</div><button disabled={busy} onClick={() => setRevision(n => n + 1)}>刷新记录</button></div>
       <label className="capture-filter">按群查看<select value={groupFilter} onChange={event => { setFocusedReference(undefined); setBatchMessageId(null); setGroupFilter(event.target.value); setOffset(0); }}><option value="">当前账号已收录的全部群</option>{availableGroups.map(group => <option key={group.id} value={group.id}>{group.name || group.id}</option>)}</select></label>
       {focusedReference && <div className="capture-card-heading"><p className="hint">正在查看来源账号 {label} {focusedReference.accountId} 的指定消息 · {focusedReference.locator}</p><button onClick={() => { setFocusedReference(undefined); setBatchMessageId(null); setRevision(n => n + 1); }}>{configuredAccount ? '返回当前账号消息' : '结束来源查看'}</button></div>}
+      {tab === 'batches' && <div className="capture-bulk">
+        <div className="toolbar">
+          <label>批次状态<select value={status} onChange={e => { setStatus(e.target.value as BatchStatus | ''); setOffset(0); }}>
+            <option value="">全部状态</option><option value="failed">失败</option><option value="uncertain">响应未知</option><option value="pending">待处理</option><option value="applied">已整理</option>
+          </select></label>
+          <label>开始日期（北京时间）<input type="date" value={start} max={end} onChange={e => { setStart(e.target.value); setOffset(0); }} /></label>
+          <label>结束日期（北京时间）<input type="date" value={end} min={start} onChange={e => { setEnd(e.target.value); setOffset(0); }} /></label>
+          <button disabled={locked || !!batchMessageId || !!(start && end && start > end)} onClick={() => sendBulk({ action: 'bulk-retry', ...dates, ...(groupFilter && { groupId: groupFilter }) })}>一键重试全部失败批次</button>
+        </div>
+        <p className="hint">一键重试覆盖所选群和日期内的所有分页，仅处理失败批次。</p>
+        <div className="toolbar">
+          <label className="check"><input type="checkbox" checked={!!chosenBatches.length && chosenBatches.length === visibleBatches.items.length} onChange={e => setSelected(e.target.checked ? visibleBatches.items.map(b => b.id) : [])} />全选本页</label>
+          <button disabled={locked || !chosenBatches.length} onClick={() => startSelected(false)}>重试所选</button>
+          <button disabled={locked || !chosenBatches.length} onClick={() => startSelected(true)}>批量重读 / 重新分析所选…</button>
+        </div>
+      </div>}
+      {progress && <div className="capture-bulk">
+        <strong>{progress.kind === 'retry' ? '批量重试' : '批量重新分析'}{progress.paused ? ' · 已暂停' : ''}</strong>
+        <progress aria-label="批量分析进度" max={progress.total || 1} value={progress.total - progress.remaining} />
+        <div className="toolbar"><span role="status">已完成 {progress.completed} / 总计 {progress.total} · 失败 {progress.failed} · 已跳过 {progress.skipped} · 剩余 {progress.remaining}</span>
+          {!!progress.remaining && <button disabled={busy} onClick={() => sendBulk({ action: progress.paused ? 'bulk-resume' : 'bulk-pause' })}>{progress.paused ? '继续' : '暂停'}</button>}
+          <button disabled={busy} onClick={() => sendBulk({ action: 'bulk-cancel' })}>{progress.remaining ? '取消队列' : '关闭进度'}</button>
+        </div>
+      </div>}
       {tab === 'batches' && batchMessageId && <div className="capture-card-heading"><p className="hint">正在查看这条消息的分析批次。</p><button onClick={() => { setBatchMessageId(null); setOffset(0); }}>返回批次列表</button></div>}
       {!recordAccount && <p className="hint">尚未绑定 {label} 账号，暂不读取消息和批次。已收集的数据仍保留在本机。</p>}
       {tab === 'messages' && (visibleMessages.items.length ? <div className="capture-message-list">{visibleMessages.items.map(message => <article className="capture-message" key={message.id}>
@@ -330,7 +405,9 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
         <QQSearchActions evidence={{ platform, groupId: message.groupId, groupName: message.groupName || nameOf(message.groupId), senderName: message.senderName, sentAt: message.sentAt, text: message.deleted ? '' : message.text }} />
         {!!message.attachments.length && <div className="capture-attachments">{message.attachments.map(item => <button key={item.id} disabled={item.status === 'deleted'} onClick={() => { setAttachment(item); setAttachmentAccount(recordAccount); setChunkOffset(0); }}><strong>{item.name || '未命名附件'}</strong><span>{attachmentStatus(item.status)}{item.size !== null ? ` · ${sizeLabel(item.size)}` : ''}</span>{item.error && <small className="warning">{item.error}</small>}</button>)}</div>}
       </article>)}</div> : <div className="empty-state"><p>这里还没有收录消息。</p><p>连接{label}、保存群选择并开始收集后，原文会显示在这里。</p></div>)}
-      {tab === 'batches' && (visibleBatches.items.length ? <div className="capture-batch-list">{visibleBatches.items.map(batch => <article key={batch.id} className="capture-batch"><div><strong>{nameOf(batch.groupId)}</strong><p className="hint">{batch.messageCount} 条消息 · {displayInstant(batch.createdAt)} · 已发出 {batch.attemptCount} 次请求</p><p className={['failed', 'uncertain'].includes(batch.status) ? 'warning' : 'hint'}>{batchLabels[batch.status]}{batch.error ? `：${batch.error}` : ''}</p></div>{['failed', 'uncertain'].includes(batch.status) ? <div className="toolbar"><button disabled={busy} onClick={() => { setReanalysis(false); if (batch.status === 'uncertain') setRetry(batch); else void action('retry', batch.id); }}>重试此批</button><button disabled={busy} onClick={() => { setReanalysis(true); setRetry(batch); }}>重读资料…</button></div> : batch.status === 'applied' ? <button disabled={busy} onClick={() => { setReanalysis(true); setRetry(batch); }}>重新分析…</button> : null}</article>)}</div> : <div className="empty-state">还没有分析批次。消息收下后按设定时间合批，也可点击「立即分析」。</div>)}
+      {tab === 'batches' && (visibleBatches.items.length ? <div className="capture-batch-list">{visibleBatches.items.map(batch => <article key={batch.id} className="capture-batch">
+        <input type="checkbox" aria-label={`选择批次 ${nameOf(batch.groupId)} ${displayInstant(batch.createdAt)}`} checked={selected.includes(batch.id)} onChange={e => setSelected(e.target.checked ? [...selected, batch.id] : selected.filter(id => id !== batch.id))} />
+        <div><strong>{nameOf(batch.groupId)}</strong><p className="hint">{batch.singleAttachment ? '单独附件分析' : `${batch.messageCount} 条消息`} · {displayInstant(batch.createdAt)} · 已发出 {batch.attemptCount} 次请求</p><p className={['failed', 'uncertain'].includes(batch.status) ? 'warning' : 'hint'}>{batchLabels[batch.status]}{batch.error ? `：${batch.error}` : ''}</p></div>{['failed', 'uncertain'].includes(batch.status) ? <div className="toolbar"><button disabled={busy} onClick={() => { setReanalysis(false); if (batch.status === 'uncertain') setRetry(batch); else void action('retry', batch.id); }}>重试此批</button><button disabled={busy} onClick={() => { setReanalysis(true); setRetry(batch); }}>重读资料…</button></div> : batch.status === 'applied' ? <button disabled={busy} onClick={() => { setReanalysis(true); setRetry(batch); }}>重新分析…</button> : null}</article>)}</div> : <div className="empty-state">还没有分析批次。消息收下后按设定时间合批，也可点击「立即分析」。</div>)}
       {tab === 'history' && <div className="capture-coverage"><p className="hint">“完整”需要实际取得目标时间范围的证据。没有返回历史或接口返回空列表时，不会当作已经补齐。</p>{snapshot.coverage.filter(item => !groupFilter || item.groupId === groupFilter).map(item => <article key={`${item.accountId}:${item.groupId}`}><div className="capture-card-heading"><strong>{nameOf(item.groupId)}</strong><span className={item.status === 'complete' ? 'success' : 'warning'}>{coverageLabels[item.status]}</span></div><p>目标：{displayInstant(item.windowStart)} 至 {displayInstant(item.windowEnd)}</p><p className="hint">已取 {item.fetchedCount} 条 · 最早：{item.earliestAt ? displayInstant(item.earliestAt) : '尚未取得'}</p>{item.error && <p className="warning">{item.error}</p>}</article>)}{!snapshot.coverage.length && <p className="hint">首次启用收集后会尝试补采最近 7 天，也可手动开始。</p>}</div>}
       {tab !== 'history' && <div className="capture-pagination"><span>共 {page.total} 条{page.total ? ` · ${offset + 1}–${Math.min(offset + page.items.length, page.total)}` : ''}</span><div><button disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 30))}>上一页</button><button disabled={offset + 30 >= page.total} onClick={() => setOffset(offset + 30)}>下一页</button></div></div>}
     </section>
@@ -338,8 +415,17 @@ export function CapturePage({ ui, initialReference, openSpace, platform = 'qq' }
       {ui.host?.spaceSnapshot && openSpace && <button type="button" className="ui-btn sm" onClick={openSpace}>管理原文与附件自动清理规则</button>}
       <div className="form-grid"><label>清理范围<select value={cleanupGroup} onChange={event => setCleanupGroup(event.target.value)}><option value="">当前账号所有群（需指定日期）</option>{availableGroups.map(group => <option key={group.id} value={group.id}>{group.name || group.id}</option>)}</select></label><label>删除此日期之前的原文<input type="date" value={cleanupBefore} onChange={event => setCleanupBefore(event.target.value)} /></label></div><p className="fine-print">按北京时间当天 00:00 截止。清理会删除原文和文件正文，保留去重标记；已经整理的候选与任务不会删除。</p><button disabled={busy || !configuredAccount || (!cleanupGroup && !cleanupBefore)} onClick={() => setConfirmCleanup(true)}>清理所选原文与附件…</button></section>
     {attachment && recordAccount && attachmentAccount === recordAccount && <Modal title={attachment.name || '附件正文'} wide onClose={() => setAttachment(null)}><div className="capture-chunk-view"><p className="hint">{attachmentStatus(attachment.status)}{attachment.error ? `：${attachment.error}` : ''}</p>
-      {wechat && ['image', 'file'].includes(attachment.kind) && <div className="capture-media-recovery">{attachment.status !== 'ready' && <p className="hint">若提示尚未下载，请先在电脑微信中打开或下载，再到对应分析批次点“重试此批”。缺少附件的批次会先等待读取，不会把未读取的内容当作已分析。</p>}<button disabled={!attachmentMessage} onClick={() => { if (!attachmentMessage) return; setBatchMessageId(attachmentMessage.id); setGroupFilter(attachmentMessage.groupId); setOffset(0); setTab('batches'); setAttachment(null); }}>查看对应分析批次</button></div>}
+      {excluded && <p className="hint">当前规则已跳过此类附件自动发送，未影响同条文字分析</p>}
+      <p className="hint">仅将此附件发送给 AI 提取事项，不会重分析整批消息。附带发送时间、发送者和允许的正文摘要，可能产生费用。</p>
+      <button disabled={busy || !snapshot.config.analysisEnabled || configuredAccount !== recordAccount || attachment.status === 'deleted' || ['voice', 'video'].includes(attachment.kind)}
+        onClick={() => void requestSnapshot(() => api.captureAction({ action: 'analyze-attachment', attachmentId: attachment.id }), () => { setAttachment(null); setNotice('附件分析完成，候选已更新。'); })}>单独发送分析</button>
+      {error && <p role="alert" className="error">{error}</p>}
+      {wechat && ['image', 'file'].includes(attachment.kind) && <div className="capture-media-recovery">{!excluded && attachment.status !== 'ready' && <p className="hint">若提示尚未下载，请先在电脑微信中打开或下载，再到对应分析批次点“重试此批”。缺少附件的批次会先等待读取，不会把未读取的内容当作已分析。</p>}<button disabled={!attachmentMessage} onClick={() => { if (!attachmentMessage) return; setStatus(''); setStart(''); setEnd(''); setBatchMessageId(attachmentMessage.id); setGroupFilter(attachmentMessage.groupId); setOffset(0); setTab('batches'); setAttachment(null); }}>查看对应分析批次</button></div>}
       {chunks ? chunks.items.length ? chunks.items.map(chunk => <article key={chunk.id}><h3>{chunk.locator}</h3>{chunk.error && <p className="warning">{chunk.error}</p>}{chunk.imageDataUrl && <img src={chunk.imageDataUrl} alt={chunk.locator} />}<pre>{chunk.text || '此处尚未取得文字正文。'}</pre></article>) : <p>尚无可显示正文。请查看附件处理状态。</p> : <p>正在读取正文…</p>}{chunks && <div className="capture-pagination"><span>共 {chunks.total} 个位置</span><div><button disabled={!chunkOffset} onClick={() => setChunkOffset(Math.max(0, chunkOffset - 5))}>上一组</button><button disabled={chunkOffset + 5 >= chunks.total} onClick={() => setChunkOffset(chunkOffset + 5)}>下一组</button></div></div>}</div></Modal>}
+    {confirmBulk && <Modal title="确认批量分析" onClose={() => setConfirmBulk(null)}>
+      <p>已选 {confirmBulk.batchIds?.length} 个批次。{confirmBulk.action === 'bulk-reanalyze' ? '将从头重读资料并重新分析' : '包含响应未知的请求'}，可能产生额外或重复费用。</p>
+      <div className="toolbar"><button onClick={() => setConfirmBulk(null)}>取消</button><button className="primary" disabled={locked} onClick={() => sendBulk(confirmBulk)}>确认发送</button></div>
+    </Modal>}
     {retry && <Modal title={reanalysis ? '重新读取资料并分析' : '重试响应未知的分析'} onClose={() => setRetry(null)}><p>{reanalysis ? '会重新读取可用资料，使用当前模型从头分析并产生新的费用。已有候选和任务保留，失败附件会再次尝试读取。此前成功的分析分片不会复用。' : '上一次请求已经发出，但没有保存到结果。重试可能产生重复费用；已经保存成功的分片会复用。'}</p><p className="hint">{nameOf(retry.groupId)} · {retry.messageCount} 条消息</p>{error && <p className="error" role="alert">{error}</p>}<div className="toolbar"><button onClick={() => setRetry(null)}>暂不重试</button><button className="primary" disabled={busy} onClick={() => void action(reanalysis ? 'reanalyze' : 'retry', retry.id)}>确认重试</button></div></Modal>}
     {confirmCleanup && <Modal title="确认清理原文与附件" onClose={() => setConfirmCleanup(false)}><p>范围：{cleanupGroup ? nameOf(cleanupGroup) : '当前账号所有群'}{cleanupBefore ? `，${cleanupBefore} 00:00（北京时间）之前` : '，全部时间'}。</p><p>原文与文件正文清理后无法在这里重新打开。已有候选、任务与安排会保留。</p><div className="toolbar"><button onClick={() => setConfirmCleanup(false)}>取消</button><button className="primary" disabled={busy} onClick={() => void cleanupRecords()}>确认清理</button></div></Modal>}
     {confirmDisconnect && <Modal title={`解除 ${label} 账号绑定`} onClose={() => setConfirmDisconnect(false)}><p>解除 {label} {configuredAccount} 的绑定，停止本次组件连接并清空当前选群，收集与自动分析都会暂停。</p><p>不会删除已经收集的消息、附件、候选或日历事项。解绑后可重新连接并切换其他{label}账号。{!wechat && '组件访问令牌仍保存在本机，可在重新连接时使用。'}</p>{snapshot.config.enabled && <div className="warning capture-disconnect-guard"><p>当前正在收集选定群，请先暂停收集后再解除绑定。</p><button disabled={busy} onClick={() => void configure({ enabled: false }, '已暂停收集。')}>先暂停收集</button></div>}<p className="hint">如有批次正在处理，请等待当前批次完成后再解除。</p>{error && <p className="error" role="alert">{error}</p>}<div className="toolbar"><button onClick={() => setConfirmDisconnect(false)}>取消</button><button className="primary" disabled={busy || snapshot.config.enabled} onClick={() => void disconnectAccount()}>确认解除绑定</button></div></Modal>}

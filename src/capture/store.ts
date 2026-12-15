@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { IdSchema, InstantSchema } from '../shared/contracts';
 import {
-  AttachmentStatusSchema, CaptureBatchPageSchema, CaptureCleanupRequestSchema, CaptureConfigSchema,
+  allowsCaptureAttachment, resolveCaptureScope, BatchStatusSchema, AttachmentStatusSchema, CaptureBatchPageSchema, CaptureCleanupRequestSchema, CaptureConfigSchema,
   CaptureMessagePageSchema, CapturePageRequestSchema, CaptureStatsSchema, GroupCoverageSchema,
   type AttachmentSummary, type CaptureBatchView, type CaptureCleanupRequest, type CaptureConfig,
   type CaptureMessageView, type CapturePageRequest, type GroupCoverage,
@@ -80,6 +80,7 @@ const BatchSchema = z.strictObject({
   attempts: z.array(AttemptSchema).max(1000), error: z.string().max(2000).nullable(),
   result: JsonSchema.nullable(), inputFingerprint: z.string().max(1000).nullable(),
   waitingForAttachments: z.boolean().optional(),
+  singleAttachmentId: IdSchema.optional(),
   contextMessageIds: z.array(IdSchema).max(1000).optional(),
 });
 export type CaptureBatch = z.infer<typeof BatchSchema>;
@@ -146,8 +147,10 @@ export function validateCaptureState(value: unknown): CaptureExportState {
     unique(batch.messageIds, '批次消息'); unique(batch.attempts.map(attempt => attempt.id), '请求尝试');
     for (const id of batch.messageIds) {
       const message = messages.get(id);
-      if (!message || message.accountId !== batch.accountId || message.groupId !== batch.groupId || batched.has(id)) throw Error('批次消息来源或成员关系无效');
-      batched.add(id);
+      if (!message || message.accountId !== batch.accountId || message.groupId !== batch.groupId || (!batch.singleAttachmentId && batched.has(id))) throw Error('批次消息来源或成员关系无效');
+      if (batch.singleAttachmentId) {
+        if (batch.messageIds.length !== 1 || attachments.get(batch.singleAttachmentId)?.messageId !== id) throw Error('单独分析附件来源无效');
+      } else batched.add(id);
     }
     if (['result-ready', 'applied'].includes(batch.status) && batch.result === null) throw Error('已完成批次缺少结果');
   }
@@ -257,6 +260,7 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
   }
   function viewBatch(value: CaptureBatch): CaptureBatchView {
     return { platform: capturePlatform(value.accountId), id: value.id, operationId: value.operationId, accountId: value.accountId, groupId: value.groupId,
+      ...(value.singleAttachmentId ? { singleAttachment: true as const } : {}),
       status: value.status, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageIds.length,
       attemptCount: value.attempts.length, error: value.error };
   }
@@ -266,6 +270,15 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
     if (query.groupId !== undefined) { clauses.push('group_id=?'); args.push(query.groupId); }
     if (query.messageId !== undefined) { clauses.push('id=?'); args.push(query.messageId); }
     return { query, where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', args };
+  }
+  function batchFilters(request: CapturePageRequest) {
+    const { query, args, where } = filters({ ...request, messageId: undefined });
+    let sql = where;
+    if (request.messageId !== undefined) { sql += ' AND id IN (SELECT batch_id FROM capture_batch_messages WHERE message_id=?)'; args.push(IdSchema.parse(request.messageId)); }
+    if (query.status) { sql += ' AND status=?'; args.push(query.status); }
+    if (query.from) { sql += ' AND julianday(created_at)>=julianday(?)'; args.push(query.from); }
+    if (query.to) { sql += ' AND julianday(created_at)<=julianday(?)'; args.push(query.to); }
+    return { query, args, where: sql };
   }
   function statistics() {
     const count = (sql: string) => Number(db.prepare(sql).get()!['n']);
@@ -514,6 +527,17 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
         return sealed;
       });
     },
+    createAttachmentBatch(item: StoredCaptureAttachment) {
+      const owner = message(item.messageId);
+      if (!owner || owner.deleted || owner.accountId !== config().accountId || attachment(item.id)?.messageId !== owner.id) throw Error('附件来源无效');
+      const at = nowInstant();
+      const value = BatchSchema.parse({ id: `qqb:${randomUUID()}`, operationId: `qq-apply:${randomUUID()}`,
+        accountId: owner.accountId, groupId: owner.groupId, status: 'pending', createdAt: at, updatedAt: at,
+        messageIds: [owner.id], singleAttachmentId: item.id, attempts: [], result: null, error: null, inputFingerprint: null });
+      // A manual attachment job never owns or displaces the automatic message membership.
+      saveBatch(value);
+      return value;
+    },
     batch, batchMessages(id: string) { const value = batch(id); return value ? value.messageIds.map(message).filter((item): item is StoredCaptureMessage => item !== null) : []; },
     contextMessagesBefore(id: string, options: { includeAttachments?: boolean; includeSharedCards?: boolean } = {}): StoredCaptureMessage[] {
       const value = batch(id); if (!value) return [];
@@ -527,10 +551,13 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
         .all(value.accountId, value.groupId, new Date(since).toISOString(), new Date(before).toISOString())
         .map(row => parsePayload(row, StoredMessageSchema)!);
     },
+    listBatchIds(request: CapturePageRequest = {}) {
+      const { where, args } = batchFilters(request);
+      return db.prepare(`SELECT id,status FROM capture_batches ${where} ORDER BY created_at,id`).all(...args)
+        .map(row => ({ id: IdSchema.parse(row.id), status: BatchStatusSchema.parse(row.status) }));
+    },
     listBatches(request: CapturePageRequest = {}) {
-      const { query, where: baseWhere, args: baseArgs } = filters({ ...request, messageId: undefined });
-      const where = request.messageId ? `${baseWhere} AND id IN (SELECT batch_id FROM capture_batch_messages WHERE message_id=?)` : baseWhere;
-      const args = request.messageId ? [...baseArgs, IdSchema.parse(request.messageId)] : baseArgs;
+      const { query, where, args } = batchFilters(request);
       const total = Number(db.prepare(`SELECT count(*) AS n FROM capture_batches ${where}`).get(...args)!['n']);
       const items = db.prepare(`SELECT payload FROM capture_batches ${where} ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?`).all(...args, query.limit, query.offset).map(row => viewBatch(parsePayload(row, BatchSchema)!));
       return CaptureBatchPageSchema.parse({ items, total, offset: query.offset, limit: query.limit });
@@ -627,6 +654,7 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
         if (value.messageIds.some(id => message(id)?.deleted)) throw Error('原文已清理，不能重新分析');
         if (platform === 'wechat' && source === 'user') {
           for (const messageId of value.messageIds) for (const item of attachments(messageId)) {
+            if (value.singleAttachmentId && item.id !== value.singleAttachmentId) continue;
             if (!item.retryable || item.hash || item.status === 'deleted') continue;
             delete item.retryable; item.status = 'pending'; item.error = null; saveAttachment(item);
           }
@@ -679,17 +707,18 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
         return count;
       });
     },
-    reanalyzeBatch(id: string, at = nowInstant()): CaptureBatch {
+    reanalyzeBatch(id: string, at = nowInstant(), allowPending = false): CaptureBatch {
       InstantSchema.parse(at);
       return transaction(() => {
-        const value = batch(id); if (!value || !['applied', 'failed', 'uncertain'].includes(value.status)) throw Error('仅已完成、失败或响应未知的批次可重新分析');
+        const value = batch(id); if (!value || !(allowPending && value.status === 'pending') && !['applied', 'failed', 'uncertain'].includes(value.status)) throw Error('仅已完成、失败或响应未知的批次可重新分析');
         if (value.result && typeof value.result === 'object' && !Array.isArray(value.result) && value.result['attachmentsCleared']) throw Error('附件缓存已清理，不能重新分析不完整的资料；消息正文与已有事项仍保留');
         if (value.messageIds.some(id => message(id)?.deleted)) throw Error('原文已清理，不能重新分析');
-        if (value.messageIds.some(id => attachments(id).some(item => item.status === 'deleted'))) throw Error('附件缓存已清理，不能重新分析不完整的资料；消息正文与已有事项仍保留');
+        if (value.messageIds.some(id => attachments(id).some(item => (!value.singleAttachmentId || item.id === value.singleAttachmentId) && item.status === 'deleted'))) throw Error('附件缓存已清理，不能重新分析不完整的资料；消息正文与已有事项仍保留');
         value.operationId = `qq-apply:${randomUUID()}`; value.result = null; value.inputFingerprint = null;
         value.waitingForAttachments = false;
         value.status = 'pending'; value.updatedAt = at; value.error = null;
         for (const id of value.messageIds) for (const item of attachments(id)) {
+          if (value.singleAttachmentId && item.id !== value.singleAttachmentId) continue;
           if (['failed', 'encrypted', 'too-large'].includes(item.status) || platform === 'wechat' && item.retryable && item.status === 'pending') {
             item.status = 'pending'; item.error = null; delete item.retryable; saveAttachment(item);
           }
@@ -730,7 +759,8 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
       for (const row of rows) {
         const message = parsePayload(row, StoredMessageSchema)!;
         if (isAddressedElsewhere(message)) continue;
-        pending.push({ message, attachment: StoredAttachmentSchema.parse(JSON.parse(String(row.attachment))) });
+        const attachment = StoredAttachmentSchema.parse(JSON.parse(String(row.attachment)));
+        if (allowsCaptureAttachment(resolveCaptureScope(active, message.groupId), attachment)) pending.push({ message, attachment });
         if (pending.length === 20) break;
       }
       return pending;
@@ -809,15 +839,21 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
         const rows = db.prepare(`SELECT payload FROM capture_messages WHERE ${clauses.join(' AND ')}`).all(...args);
         let removedAttachments = 0;
         const erasedMessages = new Set<string>();
+        const isolated = new Map<string, CaptureBatch[]>();
+        for (const row of db.prepare(`SELECT payload FROM capture_batches WHERE account_id=? AND json_extract(payload,'$.singleAttachmentId') IS NOT NULL`).all(parsed.accountId)) {
+          const job = parsePayload(row, BatchSchema)!;
+          const id = job.messageIds[0]!;
+          if (!isolated.has(id)) isolated.set(id, []);
+          isolated.get(id)!.push(job);
+        }
         for (const row of rows) {
           const value = parsePayload(row, StoredMessageSchema)!;
           const member = db.prepare('SELECT b.payload FROM capture_batches b JOIN capture_batch_messages bm ON bm.batch_id=b.id WHERE bm.message_id=?').get(value.id);
-          const owner = parsePayload(member, BatchSchema);
-          if (owner && ['preparing', 'requesting', 'result-ready'].includes(owner.status)) throw Error('所选消息正在处理或提交，请等待完成后再清理');
-          if (owner?.status === 'pending') { owner.status = 'failed'; owner.error = '原文已清理，批次停止分析'; owner.updatedAt = nowInstant(); saveBatch(owner); }
-          if (owner) {
-            // Checkpoints can contain full document text and page images. Deleting only
-            // attachment BLOBs would leave another copy of the originals in this JSON.
+          for (const owner of [parsePayload(member, BatchSchema), ...isolated.get(value.id) ?? []]) {
+            if (!owner) continue;
+            if (['preparing', 'requesting', 'result-ready'].includes(owner.status)) throw Error('所选消息正在处理或提交，请等待完成后再清理');
+            if (owner.status === 'pending') owner.status = 'failed';
+            // Checkpoints include original context and must be erased with their source.
             owner.result = owner.status === 'applied' ? { cleaned: true } : null;
             if (owner.status !== 'applied') owner.error = '原文已清理，批次不能重新分析';
             owner.updatedAt = nowInstant(); saveBatch(owner);
@@ -876,6 +912,7 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
           }
           if (options.recover !== false && item.status === 'preparing') item.status = 'pending';
           saveBatch(item);
+          if (item.singleAttachmentId) continue;
           for (const [ordinal, id] of item.messageIds.entries()) db.prepare('INSERT INTO capture_batch_messages(batch_id,message_id,ordinal) VALUES(?,?,?)').run(item.id, id, ordinal);
         }
         for (const item of state.coverage) db.prepare('INSERT INTO capture_coverage(account_id,group_id,payload) VALUES(?,?,?)').run(item.accountId, item.groupId, json(item));

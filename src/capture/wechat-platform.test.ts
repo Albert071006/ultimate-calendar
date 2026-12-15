@@ -387,3 +387,22 @@ describe('concurrent QQ and WeChat collection', () => {
     expect(checkpoint).toEqual({ latest: '2392', inspection: '992' });
   });
 });
+
+it('does not wait for excluded WeChat media or leak their names into the text analysis', async () => {
+  const { wechat, repo } = fixture();
+  wechat.saveConfig({ ...wechat.config(), analysisScope: { groupOverrides: { [group]: { mode: 'text-only' } } } });
+  const [id] = wechat.ingest([{ ...incoming(), attachments: [{ kind: 'file', name: 'excluded.pdf', locator: { id: 'synthetic' } }, { kind: 'image', name: 'excluded.png' }] }]).ids;
+  const fetcher = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"candidates":[]}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })));
+  const extract = vi.fn(), downloader = vi.fn();
+  const service = createCaptureService({ store: wechat, repository: repo, fetch: fetcher, extract, downloader,
+    getApiKey: async () => 'synthetic', credentials: { get: async () => null, set: async () => {}, status: () => ({ configured: false }) } });
+  cleanup.push(() => service.stop());
+  service.action({ action: 'analyze' });
+  await vi.waitFor(() => expect(service.busy()).toBe(false));
+  expect(wechat.listBatches().items[0]?.status).toBe('applied');
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(String(fetcher.mock.calls[0]?.[1]?.body)).not.toContain('excluded.');
+  expect(wechat.attachments(id!).every(item => item.status === 'pending')).toBe(true);
+  expect(extract).not.toHaveBeenCalled();
+  expect(downloader).not.toHaveBeenCalled();
+});
