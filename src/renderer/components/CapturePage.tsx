@@ -213,7 +213,7 @@ export function CapturePage({ ui, initialReference, platform = 'qq' }: { ui: Pla
     if (!api || !snapshot || snapshot.config.enabled) return;
     await requestSnapshot(() => api.captureAction({ action: 'disconnect' }), () => {
       setConfirmDisconnect(false);
-      setNotice('账号绑定已解除。原消息、附件与日历事项均保留；重新连接后请再次选择重要群。');
+      setNotice('账号绑定已解除。原消息、附件与日历事项均保留；现在可重新连接并切换其他账号，连接后请再次选择重要群。');
     });
   }
   async function readGroups() {
@@ -273,9 +273,9 @@ export function CapturePage({ ui, initialReference, platform = 'qq' }: { ui: Pla
           </>
           : <button className="primary" disabled={busy} onClick={() => void connect(true)}>{wechat ? '连接本机微信' : '检测日历专用 QQ 组件'}</button>}
         {!wechat && <button disabled={busy} onClick={() => void connect(false)}>连接此地址</button>}
+        {configuredAccount && <button disabled={busy} onClick={() => { setError(''); setConfirmDisconnect(true); }}>切换账号 / 解除绑定…</button>}
       </div>
       {snapshot.connection === 'account-changed' && <div className="warning"><p>组件返回的账号与旧绑定不一致，已暂停原账号的收集和分析。解除绑定后重新连接，再为新账号选择群。</p></div>}
-      {configuredAccount && !snapshot.config.enabled && <button disabled={busy} onClick={() => { setError(''); setConfirmDisconnect(true); }}>解除账号绑定…</button>}
       {wechat && <div className="fine-print"><p>首次使用需要单独配置本机微信读取环境。若提示“组件尚未配置”，请按指南完成配置后重新打开日历。</p><button type="button" disabled={busy} onClick={() => {
         if (!api?.resourceOpen) { setNotice(`请在浏览器打开配置指南：${wechatSetupUrl}`); return; }
         void request(() => api.resourceOpen!({ resource: { id: 'wechat-setup-guide', kind: 'web', name: '微信采集配置指南', url: wechatSetupUrl } }), () => setNotice('已在 Edge 打开微信采集配置指南。'));
@@ -340,6 +340,6 @@ export function CapturePage({ ui, initialReference, platform = 'qq' }: { ui: Pla
       {chunks ? chunks.items.length ? chunks.items.map(chunk => <article key={chunk.id}><h3>{chunk.locator}</h3>{chunk.error && <p className="warning">{chunk.error}</p>}{chunk.imageDataUrl && <img src={chunk.imageDataUrl} alt={chunk.locator} />}<pre>{chunk.text || '此处尚未取得文字正文。'}</pre></article>) : <p>尚无可显示正文。请查看附件处理状态。</p> : <p>正在读取正文…</p>}{chunks && <div className="capture-pagination"><span>共 {chunks.total} 个位置</span><div><button disabled={!chunkOffset} onClick={() => setChunkOffset(Math.max(0, chunkOffset - 5))}>上一组</button><button disabled={chunkOffset + 5 >= chunks.total} onClick={() => setChunkOffset(chunkOffset + 5)}>下一组</button></div></div>}</div></Modal>}
     {retry && <Modal title={reanalysis ? '重新读取资料并分析' : '重试响应未知的分析'} onClose={() => setRetry(null)}><p>{reanalysis ? '会重新读取可用资料，使用当前模型从头分析并产生新的费用。已有候选和任务保留，失败附件会再次尝试读取。此前成功的分析分片不会复用。' : '上一次请求已经发出，但没有保存到结果。重试可能产生重复费用；已经保存成功的分片会复用。'}</p><p className="hint">{nameOf(retry.groupId)} · {retry.messageCount} 条消息</p>{error && <p className="error" role="alert">{error}</p>}<div className="toolbar"><button onClick={() => setRetry(null)}>暂不重试</button><button className="primary" disabled={busy} onClick={() => void action(reanalysis ? 'reanalyze' : 'retry', retry.id)}>确认重试</button></div></Modal>}
     {confirmCleanup && <Modal title="确认清理原文与附件" onClose={() => setConfirmCleanup(false)}><p>范围：{cleanupGroup ? nameOf(cleanupGroup) : '当前账号所有群'}{cleanupBefore ? `，${cleanupBefore} 00:00（北京时间）之前` : '，全部时间'}。</p><p>原文与文件正文清理后无法在这里重新打开。已有候选、任务与安排会保留。</p><div className="toolbar"><button onClick={() => setConfirmCleanup(false)}>取消</button><button className="primary" disabled={busy} onClick={() => void cleanupRecords()}>确认清理</button></div></Modal>}
-    {confirmDisconnect && <Modal title={`解除 ${label} 账号绑定`} onClose={() => setConfirmDisconnect(false)}><p>解除 {label} {configuredAccount} 的绑定，停止本次组件连接并清空当前选群，收集与自动分析都会暂停。</p><p>不会删除已经收集的消息、附件、候选或日历事项。{!wechat && '组件访问令牌仍保存在本机，可在重新连接时使用。'}</p><p className="hint">如有批次正在处理，请等待当前批次完成后再解除。</p>{error && <p className="error" role="alert">{error}</p>}<div className="toolbar"><button onClick={() => setConfirmDisconnect(false)}>取消</button><button className="primary" disabled={busy || snapshot.config.enabled} onClick={() => void disconnectAccount()}>确认解除绑定</button></div></Modal>}
+    {confirmDisconnect && <Modal title={`解除 ${label} 账号绑定`} onClose={() => setConfirmDisconnect(false)}><p>解除 {label} {configuredAccount} 的绑定，停止本次组件连接并清空当前选群，收集与自动分析都会暂停。</p><p>不会删除已经收集的消息、附件、候选或日历事项。解绑后可重新连接并切换其他{label}账号。{!wechat && '组件访问令牌仍保存在本机，可在重新连接时使用。'}</p>{snapshot.config.enabled && <div className="warning capture-disconnect-guard"><p>当前正在收集选定群，请先暂停收集后再解除绑定。</p><button disabled={busy} onClick={() => void configure({ enabled: false }, '已暂停收集。')}>先暂停收集</button></div>}<p className="hint">如有批次正在处理，请等待当前批次完成后再解除。</p>{error && <p className="error" role="alert">{error}</p>}<div className="toolbar"><button onClick={() => setConfirmDisconnect(false)}>取消</button><button className="primary" disabled={busy || snapshot.config.enabled} onClick={() => void disconnectAccount()}>确认解除绑定</button></div></Modal>}
   </div>;
 }

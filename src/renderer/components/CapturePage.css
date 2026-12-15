@@ -24,6 +24,9 @@
 .capture-account-directory-title strong { color: #263f36; font-weight: 600; overflow-wrap: anywhere; }
 .capture-account-directory-badge { font-style: normal; font-size: 11px; line-height: 1.4; padding: 1px 7px; border-radius: 999px; background: #e2f1e9; color: #256e51; }
 .capture-account-directory-meta small { color: #677a70; font-size: 12px; }
+.capture-disconnect-guard { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 12px 0; }
+.capture-disconnect-guard p { margin: 0; flex: 1 1 220px; }
+.capture-disconnect-guard button { margin-top: 0; flex-shrink: 0; }
 .capture-group-list { max-height: 245px; min-height: 90px; overflow: auto; margin: 12px 0; padding-right: 4px; }
 .capture-group-option { display: flex; flex-direction: row; align-items: center; gap: 10px; padding: 10px 6px; border-bottom: 1px solid #eef1ee; cursor: pointer; }
 .capture-group-option span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }

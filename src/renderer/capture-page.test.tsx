@@ -228,7 +228,7 @@ describe('QQ capture page', () => {
   });
   it('confirms unlinking a changed account and calls the dedicated disconnect action without deleting records', async () => {
     const f = fixture({ connection: 'account-changed' }); await screen.findByText('QQ 账号已变化');
-    fireEvent.click(screen.getByRole('button', { name: '解除账号绑定…' }));
+    fireEvent.click(screen.getByRole('button', { name: '切换账号 / 解除绑定…' }));
     const dialog = screen.getByRole('dialog', { name: '解除 QQ 账号绑定' });
     expect(within(dialog).getByText(/不会删除已经收集的消息、附件、候选或日历事项/)).toBeTruthy();
     expect(f.action).not.toHaveBeenCalled();
@@ -254,12 +254,18 @@ describe('QQ capture page', () => {
     expect(f.config.mock.invocationCallOrder[0]!).toBeLessThan(f.connect.mock.invocationCallOrder[0]!);
     expect(await screen.findByText('自动分析已暂停')).toBeTruthy();
   });
-  it('allows unlinking a normally connected account after collection is paused', async () => {
+  it('keeps the switch/unbind action visible while collecting and lets the user pause inside the dialog before unbinding', async () => {
     const f = fixture({ config: CaptureConfigSchema.parse({ accountId: '10001', groupIds: ['g1'], enabled: true }) });
-    await screen.findByText('QQ 已在线'); expect(screen.queryByRole('button', { name: '解除账号绑定…' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '暂停收集' }));
-    fireEvent.click(await screen.findByRole('button', { name: '解除账号绑定…' }));
-    fireEvent.click(within(screen.getByRole('dialog', { name: '解除 QQ 账号绑定' })).getByRole('button', { name: '取消' }));
+    await screen.findByText('QQ 已在线');
+    fireEvent.click(screen.getByRole('button', { name: '切换账号 / 解除绑定…' }));
+    const dialog = screen.getByRole('dialog', { name: '解除 QQ 账号绑定' });
+    expect(within(dialog).getByText(/请先暂停收集后再解除绑定/)).toBeTruthy();
+    expect((within(dialog).getByRole('button', { name: '确认解除绑定' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(within(dialog).getByRole('button', { name: '先暂停收集' }));
+    await waitFor(() => expect(f.config).toHaveBeenCalledWith(expect.objectContaining({ enabled: false })));
+    await waitFor(() => expect((within(dialog).getByRole('button', { name: '确认解除绑定' }) as HTMLButtonElement).disabled).toBe(false));
+    expect(within(dialog).queryByText(/请先暂停收集后再解除绑定/)).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
     expect(f.action).not.toHaveBeenCalled();
   });
   it('targets a source message by its stable ID instead of searching the first page of a busy group', async () => {
