@@ -2,20 +2,20 @@
 
 一个把日历、课表、任务、群通知和记账放在一起的开源应用，提供本地桌面版，以及自行部署的服务器版与手机端。
 
-**推荐使用「终极日历本地版」：下载安装即可使用，无需部署服务器、注册日历账号或进行设备配对。** 资料保存在自己的电脑上；需要 AI 时，填写自己的 DeepSeek API Key，由本机直接调用。它只提供桌面端，没有手机端或跨设备同步。
+**推荐使用「终极日历本地版」：下载安装即可使用，无需部署服务器、注册日历账号或进行设备配对。** 资料保存在自己的电脑上；需要 AI 时，可登录 ChatGPT 账号或填写自己的 DeepSeek API Key，由本机直接调用。它只提供桌面端，没有手机端或跨设备同步。
 
-[下载本地版 0.10.7（Windows x64）](https://github.com/Albert071006/ultimate-calendar/releases/download/v0.10.7/UltimateCalendar-Local-Setup-0.10.7.exe) · [服务器版与手机端 0.10.7](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.7) · [反馈问题](https://github.com/Albert071006/ultimate-calendar/issues)
+[下载本地版 0.10.8（Windows x64）](https://github.com/Albert071006/ultimate-calendar/releases/download/v0.10.8/UltimateCalendar-Local-Setup-0.10.8.exe) · [服务器版与手机端 0.10.8](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.8) · [反馈问题](https://github.com/Albert071006/ultimate-calendar/issues)
 
 | 版本 | 适合谁 | 资料与 AI |
 | --- | --- | --- |
-| [本地版](https://github.com/Albert071006/ultimate-calendar/releases/tag/v0.10.7) | 只在 Windows 电脑使用，下载安装即可 | 资料在本机，AI 由本机调用自己的 DeepSeek API Key |
-| [服务器版与手机端](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.7) | 希望手机与电脑共用资料，愿意维护常在线服务器 | 资料在自己的服务器，AI 由服务器调用，手机通过 HTTPS 网页/PWA 使用 |
+| [本地版](https://github.com/Albert071006/ultimate-calendar/releases/tag/v0.10.8) | 只在 Windows 电脑使用，下载安装即可 | 资料在本机，本机可选 ChatGPT 账号或 DeepSeek API |
+| [服务器版与手机端](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.8) | 希望手机与电脑共用资料，愿意维护常在线服务器 | 资料在自己的服务器，手机通过 HTTPS 网页/PWA 使用。服务端使用 DeepSeek API，Windows 本机采集可另选 ChatGPT 账号 |
 
 ## 开始使用
 
 1. 下载 `UltimateCalendar-Local-Setup-*.exe`，按提示安装并打开「终极日历本地版」。使用安装包不需要安装 Node.js。
 2. 直接添加日程、任务、课表和账目。这些手动功能不需要 API Key，也不依赖网络。
-3. 如需 AI 助手，在「我的 → AI 与费用」保存自己的 DeepSeek API Key，选择模型及支持的思考强度后保存设置。AI 请求需要联网，费用由自己的 API 账户承担。
+3. 如需 AI 助手，在「我的 → AI 与费用」选择 AI 服务，登录 ChatGPT 账号或填写 DeepSeek API Key，选择模型及支持的推理强度后保存。AI 请求需要联网，使用所选账号的额度或按 API 计费。
 4. 如需自动整理 QQ 群通知，参见 [Windows QQ 采集安装指南](docs/qq-capture.md)。已有 OneBot 桥接的用户可直接连接，新用户可按指南试用 LLBot。也可以在「待判断 → 导入消息」手动粘贴通知。
 5. 如需微信采集，先按[微信配置指南](docs/wechat-capture.md)配置独立 Python 运行时，再在「我的 → 微信采集」连接、选择群并启用。Python、微信客户端及可选的 FFmpeg 不包含在安装包中。
 
@@ -37,6 +37,8 @@
 
 QQ 与微信采集都是需另行配置的可选功能。微信只读采集已同步到电脑的消息及已缓存、下载的附件，不自动操作微信下载；未就绪附件独立等待，不拖住其他消息。语音、视频不做内容分析。提醒需要日历进程保持运行，关机、休眠或退出期间不能即时通知。附件格式与其他边界见[本地版说明](docs/local-desktop.md)。
 
+**0.10.8 支持用 ChatGPT 账号分析群消息。** 本地版可为所有 AI 功能切换服务，Windows 标准版可单独为本机采集切换账号。QQ 和微信可按群选择分析哪些内容、单独补发附件、筛选并批量重试失败批次，也可分别设置原文和附件的保留时间。退出时可查看保存进度并取消退出。详见[纯本地版](docs/release-notes/0.10.8.md)和[服务器版与手机端](docs/release-notes/server-0.10.8.md)发布说明。
+
 **0.10.7 修复记账误判，改进群消息采集。** 生活助手误把记账指令当作查询时，会明确提示尚未保存并请你核对。QQ 和微信群通知可连同随文图片一起分析。电脑上有多个微信账号时，首次连接可从脱敏列表中选择当前登录账号。详见[本地版发布说明](docs/release-notes/0.10.7.md)和[服务器版发布说明](docs/release-notes/server-0.10.7.md)。
 
 **0.10.6 改善账单核对和群采集用量。** 生活助手区分型号、规格与付款金额，同名消费也逐笔核对付款账户。QQ 和微信采集页可调整合批时间、单独设置群分析思考强度，也可只在空闲半价时段自动分析。详见[本地版发布说明](docs/release-notes/0.10.6.md)和[服务器版发布说明](docs/release-notes/server-0.10.6.md)。
@@ -50,8 +52,8 @@ QQ 与微信采集都是需另行配置的可选功能。微信只读采集已�
 ## 数据与隐私
 
 - 本地版资料默认保存在系统「文档/终极日历本地版/数据」，备份默认位于「文档/终极日历本地版/备份」。数据不会同步到日历服务器。
-- API Key 和 QQ 桥接令牌由本机系统加密保存。仓库和安装包不包含任何人的真实资料或凭据。
-- 使用 AI 时，完成请求所需的文字、图片、附件内容或相关日历、账本上下文会直接发送给 DeepSeek。手动管理资料无需调用 AI。
+- ChatGPT 登录凭据、API Key 和 QQ 桥接令牌由本机系统加密保存。仓库和安装包不包含任何人的真实资料或凭据。
+- 使用 AI 时，完成请求所需的文字、图片、附件内容或相关日历、账本上下文会直接发送给所选的 AI 服务（OpenAI 或 DeepSeek）。手动管理资料无需调用 AI。
 - 本地版与标准版使用独立的安装身份、资料目录和更新通道；安装本地版不会自动导入旧本地资料或云端资料。
 - 自动清理保留正式记录及必要的最新有效备份。备份也包含私人资料，请妥善保存，勿上传到 Issue 或代码仓库。
 
@@ -97,11 +99,11 @@ npm run smoke
 
 ## 服务器版与手机端
 
-[服务器版 Release](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.7) 单独提供 `UltimateCalendar-Server-Mobile-0.10.7.tar.gz`，内含已构建的 Node 后端、后台备份 worker、手机网页、systemd 配置、NGINX 示例与部署说明。你需要自行部署并维护常在线的 Linux 云服务器，项目不提供公共托管账号。目标服务器安装 Node.js 24 后即可运行部署包，无需再执行 `npm ci`；管理员还需配置域名、HTTPS 和持久资料目录。部署时完整保留 `cli.mjs` 和同次构建的 `backup-worker.cjs`。
+[服务器版 Release](https://github.com/Albert071006/ultimate-calendar/releases/tag/server-v0.10.8) 单独提供 `UltimateCalendar-Server-Mobile-0.10.8.tar.gz`，内含已构建的 Node 后端、后台备份 worker、手机网页、systemd 配置、NGINX 示例与部署说明。你需要自行部署并维护常在线的 Linux 云服务器，项目不提供公共托管账号。目标服务器安装 Node.js 24 后即可运行部署包，无需再执行 `npm ci`；管理员还需配置域名、HTTPS 和持久资料目录。部署时完整保留 `cli.mjs` 和同次构建的 `backup-worker.cjs`。
 
 部署后，手机打开自己的 HTTPS 地址，输入服务器生成的一次性码配对，再添加到主屏幕。服务器持续运行时，Windows 电脑可以关机；服务器停机或不可达时，共享读写与 AI 会受影响。每个服务实例是一套共享资料，适合自己或可信设备使用。
 
-同一 Release 还提供可选 Windows 标准版 `UltimateCalendar-Setup-0.10.7.exe`，可配置为连接该服务器；独立本地版不会连接服务器。两种桌面版分别安装、保存资料和更新，标准版继续使用 `latest.yml`。
+同一 Release 还提供可选 Windows 标准版 `UltimateCalendar-Setup-0.10.8.exe`，可配置为连接该服务器；独立本地版不会连接服务器。两种桌面版分别安装、保存资料和更新，标准版继续使用 `latest.yml`。
 
 [Linux 部署与手机使用步骤](docs/server-mobile-deployment.md) · [Windows 连接说明](docs/windows-cloud-mode.md) · [自托管开发与接口说明](docs/self-hosted.md)
 
