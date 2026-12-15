@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import ctypes
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import io
@@ -29,9 +30,44 @@ local_media = importlib.util.module_from_spec(_media_spec)
 _media_spec.loader.exec_module(local_media)
 
 class ReaderError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, candidates=None):
         super().__init__(message)
         self.code = code
+        self.details = {'candidates': candidates} if candidates else {}
+
+
+def candidate_token(account_dir_name):
+    data = ('wechat-account-candidate:' + account_dir_name).encode()
+    return 'wc:' + hashlib.sha256(data).hexdigest()[:16]
+
+
+def masked_account(value):
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', value):
+        return '***'
+    if value.startswith('wxid_'):
+        return 'wxid_***' + (value[-4:] if len(value) > 9 else '')
+    return value[:2] + '***' + value[-4:] if len(value) > 6 else '***'
+
+
+def last_active_at(timestamp):
+    if type(timestamp) not in (int, float) or timestamp <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(timestamp, timezone(timedelta(hours=8))).isoformat(timespec='seconds')
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def build_candidates(accounts):
+    # list_accounts already orders directories by descending database mtime.
+    recent = accounts[:20]
+    labels = [masked_account(a['wxid']) for a in recent]
+    return [
+        {'id': candidate_token(a['account']),
+         'maskedAccount': label if labels.count(label) == 1 else f'{label}（{index}）',
+         'lastActiveAt': last_active_at(a.get('last_activity'))}
+        for index, (a, label) in enumerate(zip(recent, labels), 1)
+    ]
 
 def encode_cursor(key):
     return base64.urlsafe_b64encode(json.dumps(list(key), separators=(',', ':')).encode()).decode()
@@ -219,14 +255,34 @@ class Reader:
         self.media = None
         self.temp.cleanup()
 
-    def connect(self, account_id=None):
+    def connect(self, account_id=None, account_candidate_id=None):
         if account_id is not None and (not isinstance(account_id, str) or not account_id.startswith('wechat:')):
             raise ReaderError('VALIDATION', '微信账号标识无效')
-        accounts = self.module.list_accounts()
+        if account_candidate_id is not None:
+            if account_id is not None:
+                raise ReaderError('VALIDATION', '已绑定微信账号时不能通过候选标识切换')
+            if not isinstance(account_candidate_id, str) or not re.fullmatch(r'wc:[a-f0-9]{16}', account_candidate_id):
+                raise ReaderError('VALIDATION', '微信账号候选标识无效')
+        all_accounts = self.module.list_accounts()
         if account_id:
-            accounts = [a for a in accounts if 'wechat:' + a['wxid'] == account_id]
-        if len(accounts) != 1:
-            raise ReaderError('ACCOUNT_SELECTION_REQUIRED', '未找到唯一的微信账号；请仅保留要采集的账号登录后再连接')
+            accounts = [a for a in all_accounts if 'wechat:' + a['wxid'] == account_id]
+            if not accounts:
+                raise ReaderError('ACCOUNT_NOT_FOUND', '未找到已绑定的微信账号资料目录')
+            if len(accounts) > 1:
+                raise ReaderError('MULTIPLE_ACCOUNTS', '检测到已绑定微信账号存在多个本地资料目录')
+        else:
+            if not all_accounts:
+                raise ReaderError('ACCOUNT_NOT_FOUND', '未找到微信账号资料目录')
+            if account_candidate_id:
+                accounts = [a for a in all_accounts if candidate_token(a['account']) == account_candidate_id]
+                if len(accounts) != 1:
+                    raise ReaderError('MULTIPLE_ACCOUNTS', '所选微信账号目录已变化，请重新选择',
+                                      candidates=build_candidates(all_accounts))
+            elif len(all_accounts) > 1:
+                raise ReaderError('MULTIPLE_ACCOUNTS', '检测到多个微信账号资料目录',
+                                  candidates=build_candidates(all_accounts))
+            else:
+                accounts = all_accounts
         module = self.module
         class BoundDB(module.WeChatDB):
             # Keys stay in this process. Never read/write upstream global key caches.
@@ -252,19 +308,33 @@ class Reader:
                 self._keys = self.extract_keys()
                 if not self._keys or not any('contact' in rel and self._key_works(rel) for rel in self._keys):
                     raise ReaderError('NOT_LOGGED_IN', '无法读取该微信账号，请确认已登录且微信版本受支持')
-        self.db = BoundDB(account=accounts[0]['account'], workdir=self.temp.name)
-        self.media = local_media.LocalMedia(self.db, self.module, Path(self.temp.name) / 'media')
-        self.pids = tuple(sorted(self.db._find_weixin_pids()))
-        if not self.pids:
-            raise ReaderError('NOT_LOGGED_IN', '请先登录电脑微信')
-        self.validated_at = time.monotonic()
-        self.refresh_groups()
+        try:
+            db = BoundDB(account=accounts[0]['account'], workdir=self.temp.name)
+            pids = tuple(sorted(db._find_weixin_pids()))
+            if not pids:
+                raise ReaderError('NOT_LOGGED_IN', '请先登录电脑微信')
+            self.db = db
+            self.media = local_media.LocalMedia(self.db, self.module, Path(self.temp.name) / 'media')
+            self.pids = pids
+            self.validated_at = time.monotonic()
+            self.refresh_groups()
+        except ReaderError as error:
+            if account_id is None and account_candidate_id and len(all_accounts) > 1 and error.code == 'NOT_LOGGED_IN':
+                raise ReaderError('NOT_LOGGED_IN', str(error), candidates=build_candidates(all_accounts)) from None
+            raise
 
-    def verify(self, account_id=None):
+    def verify(self, account_id=None, account_candidate_id=None):
+        if account_candidate_id is not None:
+            if account_id is not None:
+                raise ReaderError('VALIDATION', '已绑定微信账号时不能通过候选标识切换')
+            if not isinstance(account_candidate_id, str) or not re.fullmatch(r'wc:[a-f0-9]{16}', account_candidate_id):
+                raise ReaderError('VALIDATION', '微信账号候选标识无效')
         if self.db is None:
-            self.connect(account_id)
+            self.connect(account_id, account_candidate_id)
         actual = 'wechat:' + self.db.wxid
         if account_id is not None and actual != account_id:
+            raise ReaderError('ACCOUNT_CHANGED', '微信账号已改变，请重新确认账号和群选择')
+        if account_candidate_id is not None and candidate_token(self.db.account) != account_candidate_id:
             raise ReaderError('ACCOUNT_CHANGED', '微信账号已改变，请重新确认账号和群选择')
         current_pids = tuple(sorted(self.db._find_weixin_pids()))
         if not current_pids or current_pids != self.pids:
@@ -290,12 +360,18 @@ class Reader:
             conn.close()
 
     def handle(self, request):
-        if not isinstance(request, dict) or set(request) - {'id', 'action', 'accountId', 'groupId', 'cursor', 'direction', 'since', 'limit', 'messageId', 'locatorId', 'kind'}:
+        if not isinstance(request, dict) or set(request) - {'id', 'action', 'accountId', 'accountCandidateId', 'groupId', 'cursor', 'direction', 'since', 'limit', 'messageId', 'locatorId', 'kind'}:
             raise ReaderError('VALIDATION', '微信采集请求格式无效')
         action = request.get('action')
         if action not in ('status', 'groups', 'history', 'media'):
             raise ReaderError('VALIDATION', '微信采集只允许查询状态、群列表、群历史和原消息附件')
-        account_id = self.verify(request.get('accountId'))
+        candidate_id = request.get('accountCandidateId')
+        if candidate_id is not None:
+            if action != 'status' or request.get('accountId') is not None:
+                raise ReaderError('VALIDATION', '仅可在未绑定账号连接状态核验时指定微信账号候选')
+            if not isinstance(candidate_id, str) or not re.fullmatch(r'wc:[a-f0-9]{16}', candidate_id):
+                raise ReaderError('VALIDATION', '微信账号候选标识无效')
+        account_id = self.verify(request.get('accountId'), candidate_id)
         if action == 'status':
             return {'accountId': account_id, 'nickname': self.names.get(self.db.wxid, '') or '微信账号'}
         if action == 'groups':
@@ -383,7 +459,7 @@ def main():
                     data = reader.handle(request)
                 response = {'id': request_id, 'ok': True, 'data': data}
             except ReaderError as error:
-                response = {'id': request_id, 'ok': False, 'error': {'code': error.code, 'message': str(error)}}
+                response = {'id': request_id, 'ok': False, 'error': {'code': error.code, 'message': str(error), **error.details}}
             except local_media.MediaError as error:
                 response = {'id': request_id, 'ok': False, 'error': {'code': error.code, 'message': str(error)}}
             except Exception:

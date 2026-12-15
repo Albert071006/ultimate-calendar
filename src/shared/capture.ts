@@ -103,7 +103,15 @@ export const CaptureStatsSchema = z.strictObject({
   uncertainBatches: z.number().int().nonnegative(), failedAttachments: z.number().int().nonnegative(),
 });
 export type CaptureStats = z.infer<typeof CaptureStatsSchema>;
+export const CaptureAccountCandidateSchema = z.strictObject({
+  id: z.string().regex(/^wc:[a-f0-9]{16}$/),
+  maskedAccount: z.string().min(1).max(200).regex(/^(?:wxid_\*{3}[A-Za-z0-9_.-]{0,4}|[A-Za-z0-9_.-]{2}\*{3}[A-Za-z0-9_.-]{4}|\*{3})(?:（\d{1,2}）)?$/),
+  lastActiveAt: InstantSchema.nullable(),
+});
+export type CaptureAccountCandidate = z.infer<typeof CaptureAccountCandidateSchema>;
+
 export const CaptureSnapshotSchema = z.strictObject({
+  accountCandidates: z.array(CaptureAccountCandidateSchema).max(20).optional(),
   platform: CapturePlatformSchema.optional(),
   cloudKeySync: z.strictObject({
     state: z.enum(['syncing', 'ready', 'error']), revision: z.string().uuid().nullable(), configured: z.boolean(),

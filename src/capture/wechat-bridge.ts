@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { CaptureAccountCandidateSchema } from '../shared/capture';
 import type { BridgeHealth, BridgeOptions } from './bridge';
 import type { CaptureBridge, CaptureBridgeFactory } from './service';
 import { readWechatMediaLocation } from './wechat-media';
@@ -29,7 +30,7 @@ const pendingMediaErrors = new Map([
 ]);
 const packetSchema = z.discriminatedUnion('ok', [
   z.object({ id: z.string(), ok: z.literal(true), data: z.unknown() }),
-  z.object({ id: z.string(), ok: z.literal(false), error: z.object({ code: z.string().max(100), message: z.string().max(2000) }) }),
+  z.object({ id: z.string(), ok: z.literal(false), error: z.object({ code: z.string().max(100), message: z.string().max(2000), candidates: z.array(CaptureAccountCandidateSchema).max(20).optional() }) }),
 ]);
 type Pending = { resolve(value: unknown): void; reject(reason: Error): void; timer: ReturnType<typeof setTimeout> };
 
@@ -43,7 +44,7 @@ export function createWechatBridgeFactory(runtime: WechatReaderRuntime): Capture
     let health: BridgeHealth = { state: 'stopped', connected: false, online: false, accountId: null, maskedAccount: null, nickname: null, lastEventAt: null, error: null };
     const pending = new Map<string, Pending>();
     const sources = new Map<string, { images: Set<string>; files: Set<string> }>();
-    const publish = (next: Partial<BridgeHealth>) => { health = { ...health, ...next }; options.onHealth?.({ ...health }); };
+    const publish = (next: Partial<BridgeHealth>) => { health = { ...health, accountCandidates: undefined, ...next }; options.onHealth?.({ ...health }); };
     function shutdown() {
       ++generation; active = false; buffer = ''; sources.clear();
       const workerProcess = child; child = null; sessionPath = null;
@@ -60,8 +61,8 @@ export function createWechatBridgeFactory(runtime: WechatReaderRuntime): Capture
         }
       }
     }
-    function failed(message = '微信只读读取失败，请确认微信已登录后重新连接') {
-      shutdown(); publish({ state: 'error', connected: false, online: false, error: message });
+    function failed(message = '微信只读读取失败，请确认微信已登录后重新连接', accountCandidates?: BridgeHealth['accountCandidates']) {
+      shutdown(); publish({ state: 'error', connected: false, online: false, error: message, accountCandidates });
     }
     function rpc(action: 'status' | 'groups' | 'history' | 'media', fields: Record<string, unknown> = {}): Promise<unknown> {
       if (!child || !active) return Promise.reject(Error('微信只读组件尚未连接'));
@@ -75,8 +76,8 @@ export function createWechatBridgeFactory(runtime: WechatReaderRuntime): Capture
         });
       });
     }
-    async function verifyIdentity() {
-      const value = identitySchema.parse(await rpc('status'));
+    async function verifyIdentity(initial = false) {
+      const value = identitySchema.parse(await rpc('status', initial && !accountId && options.accountCandidateId ? { accountCandidateId: options.accountCandidateId } : {}));
       if (!active) throw Error('微信读取已停止');
       if (accountId && accountId !== value.accountId) {
         shutdown(); publish({ state: 'account-mismatch', connected: false, online: false, error: '微信账号已改变，请解除原账号绑定后重新连接', accountId: value.accountId, nickname: value.nickname });
@@ -155,17 +156,29 @@ export function createWechatBridgeFactory(runtime: WechatReaderRuntime): Capture
                     request.reject(Error('微信账号验证失败')); shutdown();
                     publish({ state: 'account-mismatch', online: false, connected: false, error: '微信账号已改变，请解除原账号绑定后重新连接' });
                   } else if (/ACCOUNT|IDENTITY/.test(packet.error.code)) {
-                    // An unavailable/ambiguous account is not proof of an account change. Stop
-                    // this reader, preserving the binding and collection intent for the next poll.
-                    request.reject(Error('微信账号暂未就绪，稍后自动重试'));
-                    failed('微信账号暂未就绪，请保持原账号登录，稍后自动重试');
+                    const { code, candidates } = packet.error;
+                    const multiple = code === 'MULTIPLE_ACCOUNTS' ||
+                      (code === 'ACCOUNT_SELECTION_REQUIRED' && !accountId && !!candidates?.length);
+                    let message = '微信账号暂未就绪，请保持原账号登录，稍后自动重试';
+                    if (code === 'ACCOUNT_NOT_FOUND') {
+                      message = accountId ? '未找到已绑定的微信账号资料目录，请保持原账号登录，稍后自动重试'
+                        : '未找到本机微信账号资料目录，请确认电脑微信已登录并已同步本机资料后再连接';
+                    } else if (multiple) {
+                      message = accountId ? '检测到已绑定微信账号存在多个本地资料目录，暂无法唯一确认，请检查本地微信目录后稍后重试'
+                        : '检测到本机存在多个微信账号资料目录，请在下方选择当前登录的微信账号后再连接';
+                    }
+                    request.reject(Error(message));
+                    failed(message, multiple && !accountId ? candidates : undefined);
                   } else {
+                    const selectedLoginError = packet.error.code === 'NOT_LOGGED_IN' && !accountId && !!options.accountCandidateId;
                     if (packet.error.code === 'TOO_LARGE') request.reject(new AttachmentDownloadError('微信附件超过 25 MB 自动读取上限，请手动查看', 'too-large'));
                     else if (packet.error.code === 'UNSUPPORTED') request.reject(new AttachmentDownloadError('此微信附件格式尚不支持自动读取，请手动查看', 'unsupported'));
                     else if (pendingMediaErrors.has(packet.error.code)) request.reject(new AttachmentDownloadError(pendingMediaErrors.get(packet.error.code)!, 'failed', true));
                     else if (packet.error.code === 'AMBIGUOUS') request.reject(new AttachmentDownloadError('无法唯一匹配这条消息的本机附件，请在原消息中核对'));
+                    else if (selectedLoginError) request.reject(new AttachmentDownloadError('无法读取所选微信账号，请确认电脑微信当前登录的是该账号，或改选下方其他账号', 'failed', true));
                     else request.reject(new AttachmentDownloadError('微信本机资料暂时无法读取，请确认微信已登录', 'failed', /NOT_LOGGED_IN|NOT_RUNNING|READ_FAILED/.test(packet.error.code)));
-                    if (packet.error.code !== 'IMAGE_KEY_UNAVAILABLE' && /NOT_LOGGED_IN|NOT_RUNNING|KEY|DATABASE|INTERNAL/.test(packet.error.code)) failed();
+                    if (selectedLoginError) failed('无法读取所选微信账号，请确认电脑微信当前登录的是该账号，或改选下方其他账号', packet.error.candidates?.length ? packet.error.candidates : undefined);
+                    else if (packet.error.code !== 'IMAGE_KEY_UNAVAILABLE' && /NOT_LOGGED_IN|NOT_RUNNING|KEY|DATABASE|INTERNAL/.test(packet.error.code)) failed();
                   }
                 }
               } catch { failed('微信只读组件返回格式无效，已停止连接'); return; }
@@ -176,7 +189,7 @@ export function createWechatBridgeFactory(runtime: WechatReaderRuntime): Capture
           workerProcess.on('error', () => { if (active && currentGeneration === generation) failed('微信只读组件未能启动，请检查本机运行环境'); });
           workerProcess.on('exit', () => { if (active && currentGeneration === generation) failed('微信只读组件已退出，请确认微信已登录后重新连接'); });
           session.recordWorker(workerProcess.pid);
-          await verifyIdentity();
+          await verifyIdentity(true);
         } catch { if (active && currentGeneration === generation) failed(); }
         return { ...health };
       },

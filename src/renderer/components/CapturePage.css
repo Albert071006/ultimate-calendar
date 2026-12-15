@@ -11,6 +11,19 @@
 .capture-account-identity { display: flex; flex-wrap: wrap; gap: 18px 36px; padding: 11px 14px; background: #f3f7f3; border-radius: 8px; margin: 12px 0 16px; }
 .capture-account-identity > div { display: flex; flex-direction: column; gap: 5px; min-width: 130px; }
 .capture-account-identity strong { font-weight: 500; overflow-wrap: anywhere; user-select: text; }
+.capture-account-directories { background: #f3f7f3; border: 1px solid #dfe9e2; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+.capture-account-directories-head strong { display: block; color: #2b443b; font-weight: 600; margin-bottom: 4px; }
+.capture-account-directories-head .hint { margin: 0 0 12px; }
+.capture-account-directory-list { display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow: auto; padding-right: 2px; }
+.capture-account-directory-option { display: flex; flex-direction: row; align-items: center; gap: 11px; padding: 10px 12px; background: #fff; border: 1px solid #dfe9e2; border-radius: 8px; cursor: pointer; transition: border-color 0.15s ease, background-color 0.15s ease; }
+.capture-account-directory-option:hover { border-color: #9ec5b5; background: #fbfdfb; }
+.capture-account-directory-option.is-selected { border-color: #347b62; background: #eef6f1; }
+.capture-account-directory-option input[type="radio"] { width: auto; margin: 0; accent-color: #347b62; flex-shrink: 0; }
+.capture-account-directory-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.capture-account-directory-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.capture-account-directory-title strong { color: #263f36; font-weight: 600; overflow-wrap: anywhere; }
+.capture-account-directory-badge { font-style: normal; font-size: 11px; line-height: 1.4; padding: 1px 7px; border-radius: 999px; background: #e2f1e9; color: #256e51; }
+.capture-account-directory-meta small { color: #677a70; font-size: 12px; }
 .capture-group-list { max-height: 245px; min-height: 90px; overflow: auto; margin: 12px 0; padding-right: 4px; }
 .capture-group-option { display: flex; flex-direction: row; align-items: center; gap: 10px; padding: 10px 6px; border-bottom: 1px solid #eef1ee; cursor: pointer; }
 .capture-group-option span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }

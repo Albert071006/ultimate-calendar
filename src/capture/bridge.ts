@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import type { CaptureAccountCandidate } from '../shared/capture';
 
 type Raw = Record<string, unknown>;
 export type BridgeHealth = {
@@ -10,6 +11,7 @@ export type BridgeHealth = {
   online: boolean;
   accountId: string | null;
   maskedAccount: string | null;
+  accountCandidates?: CaptureAccountCandidate[];
   nickname: string | null;
   lastEventAt: string | null;
   error: string | null;
@@ -33,6 +35,7 @@ function attachmentLocation(data: Raw): BridgeAttachmentLocation {
 }
 export type BridgeOptions = BridgeConfiguration & {
   expectedAccountId?: string | null;
+  accountCandidateId?: string | null;
   isGroupSelected: (accountId: string, groupId: string) => boolean;
   onMessage?: (message: Raw) => void;
   onRecall?: (notice: Raw) => void;

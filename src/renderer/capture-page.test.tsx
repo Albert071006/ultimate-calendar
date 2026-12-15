@@ -411,4 +411,40 @@ describe('WeChat capture page', () => {
     expect(await screen.findByRole('button', { name: '复制 微信 搜索关键词' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '复制 QQ 搜索关键词' })).toBeNull();
   });
+  it('lets an unbound user choose among masked WeChat account candidates and connect the selected one', async () => {
+    const candidates = [
+      { id: 'wc:0123456789abcdef', maskedAccount: 'wxid_***1234', lastActiveAt: '2026-12-15T14:00:00+08:00' },
+      { id: 'wc:1123456789abcdef', maskedAccount: 'ab***5678', lastActiveAt: null },
+    ];
+    const f = fixture({
+      platform: 'wechat',
+      config: CaptureConfigSchema.parse({ platform: 'wechat', accountId: null, groupIds: [], enabled: false }),
+      connection: 'error',
+      error: '检测到本机存在多个微信账号资料目录，请在下方选择当前登录的微信账号后再连接',
+      accountCandidates: candidates,
+      accountLabel: null,
+      accountName: null,
+    }, undefined, undefined, 'local', 'wechat');
+    expect(await screen.findByText('检测到多个本机微信账号，请选择当前登录的账号')).toBeTruthy();
+    const radios = screen.getAllByRole('radio') as HTMLInputElement[];
+    expect(radios).toHaveLength(2);
+    expect(radios[0]!.checked).toBe(true);
+    fireEvent.click(radios[1]!);
+    expect(radios[1]!.checked).toBe(true);
+    f.connect.mockResolvedValueOnce({
+      ok: true,
+      data: {
+        ...f.state(),
+        config: CaptureConfigSchema.parse({ platform: 'wechat', accountId: 'wechat:synthetic-picked', groupIds: [], enabled: false }),
+        connection: 'online',
+        accountName: '合成微信',
+        error: null,
+        accountCandidates: undefined,
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '连接所选微信账号' }));
+    await waitFor(() => expect(f.connect).toHaveBeenCalledExactlyOnceWith({ accountCandidateId: 'wc:1123456789abcdef' }));
+    expect(await screen.findByText('微信 已在线')).toBeTruthy();
+    expect(screen.queryByRole('radiogroup', { name: '本机微信账号列表' })).toBeNull();
+  });
 });

@@ -299,21 +299,78 @@ class BoundDatabaseTests(unittest.TestCase):
         self.reader.refresh_groups.reset_mock()
         with self.assertRaises(worker.ReaderError) as caught:
             self.reader.connect('wechat:wxid_fictional')
-        self.assertEqual(caught.exception.code, 'ACCOUNT_SELECTION_REQUIRED')
+        self.assertEqual(caught.exception.code, 'ACCOUNT_NOT_FOUND')
         self.assertIs(self.reader.db, original_db)
         self.reader.refresh_groups.assert_not_called()
 
-    def test_ambiguous_unbound_accounts_are_not_read(self):
+    def test_no_accounts(self):
+        self.reader.module.list_accounts = lambda: []
+        with self.assertRaises(worker.ReaderError) as caught:
+            self.reader.connect()
+        self.assertEqual(caught.exception.code, 'ACCOUNT_NOT_FOUND')
+        self.assertEqual(caught.exception.details, {})
+
+    def test_bound_account_ignores_unrelated_directories_but_rejects_duplicates(self):
+        own = {'wxid': 'wxid_fictional', 'account': 'wxid_fictional_0000'}
+        accounts = [{'wxid': 'wxid_other', 'account': 'wxid_other_1234'}, own]
+        self.reader.module.list_accounts = lambda: accounts
+        self.reader.connect('wechat:wxid_fictional')
+        self.assertEqual(self.reader.db.account, own['account'])
+        accounts.append(dict(own, account='wxid_fictional_1111'))
+        with self.assertRaises(worker.ReaderError) as caught:
+            self.reader.connect('wechat:wxid_fictional')
+        self.assertEqual(caught.exception.code, 'MULTIPLE_ACCOUNTS')
+        self.assertEqual(caught.exception.details, {})
+
+    def test_ambiguous_unbound_accounts_require_selection_then_connect_with_candidate_token(self):
         original_db = self.reader.db
-        self.reader.module.list_accounts = Mock(return_value=[
-            {'wxid': 'wxid_fictional', 'account': 'wxid_fictional_0000'},
-            {'wxid': 'wxid_other', 'account': 'wxid_other_0000'}])
+        first = {'wxid': 'wxid_fictional', 'account': 'wxid_fictional_0000', 'last_activity': 200}
+        second = {'wxid': 'wxid_other1234', 'account': 'wxid_other1234_9999', 'last_activity': 100}
+        self.reader.module.list_accounts = Mock(return_value=[first, second])
         self.reader.refresh_groups.reset_mock()
         with self.assertRaises(worker.ReaderError) as caught:
             self.reader.connect()
-        self.assertEqual(caught.exception.code, 'ACCOUNT_SELECTION_REQUIRED')
+        self.assertEqual(caught.exception.code, 'MULTIPLE_ACCOUNTS')
         self.assertIs(self.reader.db, original_db)
         self.reader.refresh_groups.assert_not_called()
+        token = caught.exception.details['candidates'][1]['id']
+
+        class MultiVendorBase:
+            def __init__(self, account, workdir):
+                self.account = account
+                self.wxid = worker.re.sub(r'_\w{4}$', '', account)
+                self.workdir = workdir
+                self.account_dir = workdir
+                if self.wxid != 'wxid_other1234':
+                    raise worker.ReaderError('NOT_LOGGED_IN', '无法读取该微信账号，请确认已登录且微信版本受支持')
+            def _find_weixin_pids(self):
+                return [12345]
+
+        self.reader.module.WeChatDB = MultiVendorBase
+        # Picking the non-logged-in directory fails with NOT_LOGGED_IN and preserves candidates.
+        wrong_token = caught.exception.details['candidates'][0]['id']
+        with self.assertRaises(worker.ReaderError) as failed_pick:
+            self.reader.connect(account_candidate_id=wrong_token)
+        self.assertEqual(failed_pick.exception.code, 'NOT_LOGGED_IN')
+        self.assertEqual(len(failed_pick.exception.details['candidates']), 2)
+        self.assertIs(self.reader.db, original_db)
+
+        # Picking an outdated/unknown token requests reselection with fresh candidates.
+        with self.assertRaises(worker.ReaderError) as stale_pick:
+            self.reader.connect(account_candidate_id='wc:ffffffffffffffff')
+        self.assertEqual(stale_pick.exception.code, 'MULTIPLE_ACCOUNTS')
+        self.assertEqual(len(stale_pick.exception.details['candidates']), 2)
+
+        # Picking the logged-in candidate connects and binds that exact directory.
+        self.reader.connect(account_candidate_id=token)
+        self.assertEqual(self.reader.db.account, second['account'])
+        self.assertEqual(self.reader.db.wxid, 'wxid_other1234')
+        self.reader.refresh_groups.assert_called_once()
+
+        # Cannot combine bound accountId with accountCandidateId.
+        with self.assertRaises(worker.ReaderError) as invalid_combo:
+            self.reader.connect('wechat:wxid_other1234', account_candidate_id=token)
+        self.assertEqual(invalid_combo.exception.code, 'VALIDATION')
 
     def test_temporarily_unavailable_identity_stops_reads_without_claiming_account_changed(self):
         self.reader.validated_at = worker.time.monotonic() - 61
@@ -326,6 +383,41 @@ class BoundDatabaseTests(unittest.TestCase):
 
 
 class SessionStartupTests(unittest.TestCase):
+    def test_discovery_response_contains_only_masked_directory_metadata(self):
+        reader = worker.Reader.__new__(worker.Reader)
+        reader.db = None
+        accounts = [{'account': f'wxid_synthetic1234_{i:04}', 'wxid': 'wxid_synthetic1234',
+                     'path': 'C:/private/fixture', 'last_activity': 100 - i} for i in range(21)]
+        reader.module = types.SimpleNamespace(list_accounts=lambda: accounts, WeChatDB=Mock())
+        reader.close = Mock()
+        output = Mock()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(worker, 'Reader', return_value=reader), \
+                patch.object(worker.sys, 'argv', ['worker.py', '--workdir', directory]), \
+                patch.object(worker.sys, 'stdin', types.SimpleNamespace(buffer=io.BytesIO(b'{"id":1,"action":"status"}\n'))), \
+                patch.object(worker.sys, 'stdout', output):
+            worker.main()
+        reader.module.WeChatDB.assert_not_called()
+        line = output.write.call_args.args[0]
+        self.assertNotIn('wxid_synthetic1234', line)
+        self.assertNotIn('private', line)
+        error = json.loads(line)['error']
+        self.assertEqual(error['code'], 'MULTIPLE_ACCOUNTS')
+        candidates = error['candidates']
+        self.assertEqual(len(candidates), 20)
+        self.assertEqual(len({a['maskedAccount'] for a in candidates}), 20)
+        self.assertEqual(candidates[0]['lastActiveAt'], '1970-01-01T08:01:40+08:00')
+        self.assertEqual(candidates[-1]['lastActiveAt'], '1970-01-01T08:01:21+08:00')
+        self.assertRegex(candidates[0]['id'], r'^wc:[a-f0-9]{16}$')
+        self.assertEqual(worker.build_candidates(accounts), candidates)
+
+    def test_short_labels_and_unknown_activity(self):
+        self.assertEqual(worker.masked_account('wxid_abcdef1234'), 'wxid_***1234')
+        self.assertEqual(worker.masked_account('abfiction1234'), 'ab***1234')
+        self.assertEqual(worker.masked_account('short'), '***')
+        for invalid in (None, 0, -1, True, 'invalid', float('inf'), float('nan')):
+            self.assertIsNone(worker.last_active_at(invalid))
+
     def test_eof_before_parent_registers_worker_does_not_initialize_cache(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(worker, 'Reader') as reader, \
@@ -346,7 +438,15 @@ class RequestTests(unittest.TestCase):
         self.reader.verify = Mock(return_value='wechat:wxid_fictional')
 
     def test_send_and_arbitrary_arguments_rejected_before_any_database_read(self):
-        for request in ({'id': 1, 'action': 'send'}, {'id': 1, 'action': 'status', 'script': 'anything'}, [], None):
+        for request in (
+            {'id': 1, 'action': 'status', 'accountId': 'wechat:wxid_fictional', 'accountCandidateId': 'wc:0123456789abcdef'},
+            {'id': 1, 'action': 'groups', 'accountCandidateId': 'wc:0123456789abcdef'},
+            {'id': 1, 'action': 'status', 'accountCandidateId': 'not-a-valid-token'},
+            {'id': 1, 'action': 'send'},
+            {'id': 1, 'action': 'status', 'script': 'anything'},
+            [],
+            None,
+        ):
             with self.subTest(request=request), self.assertRaises(worker.ReaderError):
                 self.reader.handle(request)
         self.reader.verify.assert_not_called()

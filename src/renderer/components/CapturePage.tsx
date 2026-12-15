@@ -55,6 +55,7 @@ export function CapturePage({ ui, initialReference, platform = 'qq' }: { ui: Pla
   const openedReferenceAttachment = useRef<string | null>(null);
   const [cleanupGroup, setCleanupGroup] = useState(''), [cleanupBefore, setCleanupBefore] = useState(''), [confirmCleanup, setConfirmCleanup] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [selectedCandidateId, setSelectedCandidateId] = useState('');
   const accountRevision = useRef(0);
   const snapshotRevision = useRef(0), pendingRequests = useRef(0);
   const mounted = useRef(true);
@@ -104,6 +105,12 @@ export function CapturePage({ ui, initialReference, platform = 'qq' }: { ui: Pla
     return () => { alive = false; if (timer !== undefined) window.clearInterval(timer); unsubscribe(); };
   }, [api, cloudMode, acceptSnapshot, label]);
   const configuredAccount = snapshot?.config.accountId;
+  const candidates = wechat && !configuredAccount ? snapshot?.accountCandidates : undefined;
+  const candidateIdsKey = candidates?.map(item => item.id).join('\0') ?? '';
+  useEffect(() => {
+    if (!candidates?.length) { setSelectedCandidateId(''); return; }
+    setSelectedCandidateId(current => candidates.some(item => item.id === current) ? current : candidates[0]!.id);
+  }, [candidateIdsKey]);
   const recordAccount = focusedReference?.accountId ?? configuredAccount ?? null;
   const messageScope = recordAccount ? JSON.stringify([recordAccount, groupFilter, focusedReference?.messageId ?? null, offset]) : null;
   const batchScope = recordAccount ? JSON.stringify([recordAccount, groupFilter, batchMessageId, offset]) : null;
@@ -169,7 +176,7 @@ export function CapturePage({ ui, initialReference, platform = 'qq' }: { ui: Pla
       if (message !== analysisStartedNotice || next.config.analysisEnabled) setNotice(message);
     });
   }
-  async function connect(detect: boolean) {
+  async function connect(detect: boolean, accountCandidateId?: string) {
     if (!api || !snapshot) return;
     if (!wechat && !detect && (endpoint !== snapshot.config.endpoint || flavor !== snapshot.config.flavor)) {
       try {
@@ -178,9 +185,16 @@ export function CapturePage({ ui, initialReference, platform = 'qq' }: { ui: Pla
       } catch { setError('请填写有效的本机回环地址，例如 ws://127.0.0.1:43131。'); return; }
     }
     const entered = token.current?.value.trim();
-    const pending = api.captureConnect(wechat ? {} : { detect, ...(!detect && entered ? { token: entered } : {}) });
+    const pending = api.captureConnect(wechat ? (accountCandidateId ? { accountCandidateId } : {}) : { detect, ...(!detect && entered ? { token: entered } : {}) });
     if (token.current) token.current.value = '';
-    await requestSnapshot(() => pending, value => { setEndpoint(value.config.endpoint); setFlavor(value.config.flavor); setNotice(value.connection === 'online' ? `连接成功，请核对 ${label} 账号、选群以及收集和自动分析开关。` : '已检查连接，请查看当前状态。'); });
+    await requestSnapshot(() => pending, value => {
+      setEndpoint(value.config.endpoint); setFlavor(value.config.flavor);
+      setNotice(value.connection === 'online'
+        ? `连接成功，请核对 ${label} 账号、选群以及收集和自动分析开关。`
+        : value.accountCandidates?.length && !value.config.accountId
+          ? `检测到 ${value.accountCandidates.length} 个本机微信账号资料目录，请在下方选择当前登录的账号后再连接。`
+          : wechat && value.error ? '' : '已检查连接，请查看当前状态。');
+    });
   }
   async function action(action: 'analyze' | 'backfill' | 'retry' | 'reanalyze' | 'pause-analysis', batchId?: string) {
     if (!api) return;
@@ -219,7 +233,7 @@ export function CapturePage({ ui, initialReference, platform = 'qq' }: { ui: Pla
   const attachmentMessage = attachment ? visibleMessages.items.find(message => message.attachments.some(item => item.id === attachment.id)) : undefined;
   if (!api) return <div className="empty-state">请在 Windows 桌面应用中打开{label}采集。</div>;
   if (!snapshot) return <div className="capture-page"><p role={error ? 'alert' : 'status'} className={error ? 'error' : undefined}>{error || `正在读取${label}采集状态…`}</p></div>;
-  const analysisPausedReason = !snapshot.config.analysisEnabled ? snapshot.error : null;
+  const analysisPausedReason = !snapshot.config.analysisEnabled && !(wechat && snapshot.connection === 'error') ? snapshot.error : null;
   const peakPaused = snapshot.config.analysisEnabled && snapshot.config.offPeakOnly && isDeepSeekPeakTime(Date.now());
   const batchWait = snapshot.config.batchWaitSeconds;
 
@@ -235,7 +249,31 @@ export function CapturePage({ ui, initialReference, platform = 'qq' }: { ui: Pla
       {!wechat && <div className="form-grid"><label>日历专用桥接类型<select value={flavor} onChange={event => setFlavor(event.target.value as 'napcat' | 'snowluma')}><option value="napcat">NapCat</option><option value="snowluma">SnowLuma（日历专用实例）</option></select></label><label>本机桥接地址<input value={endpoint} onChange={event => setEndpoint(event.target.value)} spellCheck={false} /></label>
         <label>桥接访问令牌<input ref={token} type="password" autoComplete="off" placeholder={snapshot.credentialConfigured ? '已保存，无需重填；填写可更换' : '连接组件要求的访问令牌'} /></label>
       </div>}
-      <div className="toolbar"><button className="primary" disabled={busy} onClick={() => void connect(true)}>{wechat ? '连接本机微信' : '检测日历专用 QQ 组件'}</button>{!wechat && <button disabled={busy} onClick={() => void connect(false)}>连接此地址</button>}</div>
+      {!!candidates?.length && <section className="capture-account-directories" aria-label="选择本机微信账号">
+        <div className="capture-account-directories-head">
+          <strong>检测到多个本机微信账号，请选择当前登录的账号</strong>
+          <p className="hint">仅展示脱敏标识与最近活跃时间，无需删除历史账号资料；确认后会按电脑微信当前登录状态完成身份验证。</p>
+        </div>
+        <div className="capture-account-directory-list" role="radiogroup" aria-label="本机微信账号列表">{candidates.map((candidate, index) => <label key={candidate.id} className={`capture-account-directory-option ${selectedCandidateId === candidate.id ? 'is-selected' : ''}`}>
+          <input type="radio" name="wechat-account-candidate" value={candidate.id} checked={selectedCandidateId === candidate.id} disabled={busy} onChange={() => setSelectedCandidateId(candidate.id)} />
+          <span className="capture-account-directory-meta">
+            <span className="capture-account-directory-title">
+              <strong>{candidate.maskedAccount}</strong>
+              {index === 0 && candidate.lastActiveAt && <em className="capture-account-directory-badge">最近活跃</em>}
+            </span>
+            <small>最近活跃：{candidate.lastActiveAt ? displayInstant(candidate.lastActiveAt) : '未知'}</small>
+          </span>
+        </label>)}</div>
+      </section>}
+      <div className="toolbar">
+        {candidates?.length
+          ? <>
+            <button className="primary" disabled={busy || !selectedCandidateId} onClick={() => void connect(true, selectedCandidateId)}>连接所选微信账号</button>
+            <button disabled={busy} onClick={() => void connect(true)}>重新检测</button>
+          </>
+          : <button className="primary" disabled={busy} onClick={() => void connect(true)}>{wechat ? '连接本机微信' : '检测日历专用 QQ 组件'}</button>}
+        {!wechat && <button disabled={busy} onClick={() => void connect(false)}>连接此地址</button>}
+      </div>
       {snapshot.connection === 'account-changed' && <div className="warning"><p>组件返回的账号与旧绑定不一致，已暂停原账号的收集和分析。解除绑定后重新连接，再为新账号选择群。</p></div>}
       {configuredAccount && !snapshot.config.enabled && <button disabled={busy} onClick={() => { setError(''); setConfirmDisconnect(true); }}>解除账号绑定…</button>}
       {wechat && <div className="fine-print"><p>首次使用需要单独配置本机微信读取环境。若提示“组件尚未配置”，请按指南完成配置后重新打开日历。</p><button type="button" disabled={busy} onClick={() => {

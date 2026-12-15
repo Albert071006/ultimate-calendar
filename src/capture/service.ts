@@ -94,7 +94,9 @@ export function createCaptureService(options: {
   let groupNames = new Map<string, string>(); let connectPromise: Promise<z.infer<typeof CaptureSnapshotSchema>> | null = null;
   function snapshot() {
     const state = health?.state, config = store.config();
-    return CaptureSnapshotSchema.parse({ platform, config, connection: state === 'online' ? 'online' : state === 'account-mismatch' ? 'account-changed' : state === 'connecting' ? 'connecting' : state === 'error' ? 'error' : 'disconnected', accountLabel: health?.maskedAccount ?? null, accountName: health?.nickname ?? null, error: (error ?? health?.error)?.replaceAll('QQ', platformName) ?? null, lastReceivedAt, credentialConfigured: platform === 'wechat' ? !!health?.online : options.credentials.status().configured, analysisWaitingForKey: !!store.credentialPause(), stats: store.stats(), coverage: store.listCoverage(config.accountId ?? undefined).filter(item => config.groupIds.includes(item.groupId)) });
+    return CaptureSnapshotSchema.parse({ platform, config,
+      ...(platform === 'wechat' && !config.accountId && health?.accountCandidates?.length ? { accountCandidates: health.accountCandidates } : {}),
+      connection: state === 'online' ? 'online' : state === 'account-mismatch' ? 'account-changed' : state === 'connecting' ? 'connecting' : state === 'error' ? 'error' : 'disconnected', accountLabel: health?.maskedAccount ?? null, accountName: health?.nickname ?? null, error: (error ?? health?.error)?.replaceAll('QQ', platformName) ?? null, lastReceivedAt, credentialConfigured: platform === 'wechat' ? !!health?.online : options.credentials.status().configured, analysisWaitingForKey: !!store.credentialPause(), stats: store.stats(), coverage: store.listCoverage(config.accountId ?? undefined).filter(item => config.groupIds.includes(item.groupId)) });
   }
   function emit() { if (!stopped && !notifyTimer) notifyTimer = setTimeout(() => { notifyTimer = null; if (!stopped) options.onChanged?.(snapshot()); }, 200); }
   function clearManualAnalysis() { manualAnalyzeRequested = false; manualThrough = undefined; manualBatchIds.clear(); }
@@ -104,7 +106,12 @@ export function createCaptureService(options: {
     try { const message = normalizeMessage(raw, accountId, groupNames); if (message) { const result = store.ingest([message]); if (result.inserted) { lastReceivedAt = nowInstant(); emit(); } } }
     catch { error = '有一条消息格式无法保存，已保留采集连接；请检查历史补采状态'; emit(); }
   }
-  async function connect(request: { token?: string; detect?: boolean } = {}): Promise<z.infer<typeof CaptureSnapshotSchema>> {
+  async function connect(request: { token?: string; detect?: boolean; accountCandidateId?: string } = {}): Promise<z.infer<typeof CaptureSnapshotSchema>> {
+    if (request.accountCandidateId !== undefined) {
+      if (platform !== 'wechat') throw new WorkflowError('VALIDATION', '仅微信采集支持选择本机账号目录');
+      if (store.config().accountId) throw new WorkflowError('VALIDATION', '当前已绑定微信账号，请先解除原账号绑定后再切换账号');
+      if (!/^wc:[a-f0-9]{16}$/.test(request.accountCandidateId)) throw new WorkflowError('VALIDATION', '微信账号候选标识无效');
+    }
     if (connectPromise) return connectPromise;
     if (running || historyRunning) throw new WorkflowError('CONFLICT', '当前采集或分析仍在处理，请暂停并等待后再重新连接');
     connectPromise = (async () => {
@@ -122,7 +129,7 @@ export function createCaptureService(options: {
       const token = platform === 'wechat' ? '' : await options.credentials.get(); if (platform === 'qq' && !token) throw new WorkflowError('VALIDATION', '请检测现有配置或填写本机 QQ 接口访问令牌');
       if (platform === 'wechat' && !options.bridgeFactory) throw new WorkflowError('VALIDATION', '微信只读采集组件尚未配置');
       const generation = ++connectionGeneration; bridge?.stop(); health = null; error = null; emit();
-      bridge = (options.bridgeFactory ?? createReadOnlyBridge)({ ...selected, endpoint: store.config().endpoint, flavor: store.config().flavor, token: token ?? '', expectedAccountId: store.config().accountId, isGroupSelected: (accountId, groupId) => permitted(accountId, groupId, false),
+      bridge = (options.bridgeFactory ?? createReadOnlyBridge)({ ...selected, endpoint: store.config().endpoint, flavor: store.config().flavor, token: token ?? '', expectedAccountId: store.config().accountId, accountCandidateId: platform === 'wechat' && !store.config().accountId ? request.accountCandidateId ?? null : null, isGroupSelected: (accountId, groupId) => permitted(accountId, groupId, false),
         onMessage: ingest,
         onRecall: raw => { const accountId = health?.accountId; if (!accountId) return; const m = store.messageByKey(accountId, string(raw.group_id), string(raw.message_id)); if (m) { store.markMessageChanged(m.id); emit(); } },
         onHealth: next => {
