@@ -63,17 +63,17 @@ export async function startCollectorMode(directory: string, dependencies: Collec
     if (closePromise) return closePromise;
     closing = true;
     closePromise = (async () => {
-      const syncingClosed = keySync?.close();
+      capture?.beginDrain?.(); wechat?.beginDrain?.();
       account?.stop();
       space?.stop();
-      try { capture?.stop(); wechat?.stop(); } catch { warn('COLLECTOR_STOP_FAILED'); throw Error('采集尚未安全停止，数据库保持打开；请重试退出'); }
-      try { documents?.dispose(); } catch { warn('COLLECTOR_DOCUMENT_DISPOSE_FAILED'); throw Error('文档处理尚未安全停止，数据库保持打开；请重试退出'); }
-      const timer = setTimeout(() => abort.abort(), Math.max(0, dependencies.shutdownGraceMs ?? 25_000)); timer.unref();
+      const timer = setTimeout(() => abort.abort(), Math.max(0, dependencies.shutdownGraceMs ?? 600_000)); timer.unref();
       try {
-        if (syncingClosed) await syncingClosed;
-        // stop() prevents new collection but in-flight callbacks still finalize batches.
+        // Keep bridges and document workers available until the current checkpoint is saved.
         // Never close their SQLite connections until both activity indicators are idle.
         while (capture?.busy() || wechat?.busy() || queue?.busy() || activeCalls || space?.isRunning()) await wait(50);
+        if (keySync) await keySync.close();
+        try { capture?.stop(); wechat?.stop(); } catch { warn('COLLECTOR_STOP_FAILED'); throw Error('采集尚未安全停止，数据库保持打开；请重试退出'); }
+        try { documents?.dispose(); } catch { warn('COLLECTOR_DOCUMENT_DISPOSE_FAILED'); throw Error('文档处理尚未安全停止，数据库保持打开；请重试退出'); }
         try { wechatStore?.close(); store?.close(); } finally { repository?.close(); closed = true; subscribers.clear(); }
       } finally { clearTimeout(timer); }
     })();
@@ -121,7 +121,7 @@ export async function startCollectorMode(directory: string, dependencies: Collec
     queue = (dependencies.createModelRequestQueue ?? createModelRequestQueue)();
     const transport = dependencies.fetch ?? fetch;
     const cancellableFetch: typeof fetch = async (input, init) => {
-      if (closing) throw new WorkflowError('CANCELLED', '采集模式正在退出，未继续请求模型');
+      if (abort.signal.aborted || closed) throw new WorkflowError('CANCELLED', '采集模式正在退出，未继续请求模型');
       const signal = AbortSignal.any([abort.signal, ...(init?.signal ? [init.signal] : [])]);
       let cancel: () => void = () => {};
       try { return await Promise.race([transport(input, { ...init, signal }), new Promise<Response>((_done, reject) => {
@@ -129,7 +129,7 @@ export async function startCollectorMode(directory: string, dependencies: Collec
       })]); } finally { signal.removeEventListener('abort', cancel); }
     };
     const getApiKey = async () => {
-      if (closing) throw new WorkflowError('CANCELLED', '采集模式正在退出');
+      if (abort.signal.aborted || closed) throw new WorkflowError('CANCELLED', '采集模式正在退出');
       if (keySync) return keySync.getApiKey();
       const key = await keys.get();
       if (!key && keys.status().loadError) throw new WorkflowError('STORAGE', '已保存密钥暂未载入，原凭据保留；请正常退出后重试');
@@ -149,10 +149,7 @@ export async function startCollectorMode(directory: string, dependencies: Collec
     const unavailable = () => { throw new WorkflowError('INTERNAL', '本机采集能力尚未准备好，请重试。'); };
     space = (dependencies.createSpaceManager ?? createSpaceManager)({ directory,
       isBusy: () => closing || activeCalls > 0 || !!capture?.busy() || !!wechat?.busy() || !!queue?.busy(),
-      attachments: {
-        previewAttachmentRetention: policy => capture?.previewAttachmentRetention?.(policy) ?? unavailable(),
-        cleanAttachments: policy => capture?.cleanAttachments?.(policy) ?? unavailable(),
-      },
+      attachments: capture, wechat,
       clearCache: dependencies.clearCache ?? (() => session.defaultSession.clearCache()),
     });
     const handlers: Record<string, (input: any) => unknown | Promise<unknown>> = {

@@ -67,8 +67,8 @@ export function MePage({ snapshot, ui, section, setSection, updates, select, edi
           {current === 'focus-settings' && <FocusSettings snapshot={snapshot} ui={ui} />}
           {current === "goals" && <Goals snapshot={snapshot} ui={ui} select={select} create={() => edit({ entity: "goal" })} exportGoal={exportGoal} />}
           {current === "courses" && <CourseEditor key={coursePreview?.sourceId ?? "courses"} snapshot={snapshot} ui={ui} edit={edit} initial={coursePreview} openSource={openSource} />}
-          {current === "capture" && <CapturePage key="qq" ui={ui} initialReference={captureReference?.accountId.startsWith('wechat:') ? undefined : captureReference} />}
-          {current === "wechat-capture" && <CapturePage key="wechat" ui={ui} platform="wechat" initialReference={captureReference?.accountId.startsWith('wechat:') ? captureReference : undefined} />}
+          {current === "capture" && <CapturePage openSpace={() => setSection("data")} key="qq" ui={ui} initialReference={captureReference?.accountId.startsWith('wechat:') ? undefined : captureReference} />}
+          {current === "wechat-capture" && <CapturePage openSpace={() => setSection("data")} key="wechat" ui={ui} platform="wechat" initialReference={captureReference?.accountId.startsWith('wechat:') ? captureReference : undefined} />}
           {current === "ledger" && ui.client && <LedgerRulesSettings api={ui.client} />}
           {settingsSections.includes(current) && (
             <Settings snapshot={snapshot} ui={ui} courses={() => setSection("courses")} updates={updates} section={current as SettingsSection} onSection={setSection} />

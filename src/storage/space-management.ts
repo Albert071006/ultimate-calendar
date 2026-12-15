@@ -3,19 +3,20 @@ import { statfsSync } from 'node:fs';
 import { openDatabase } from './database';
 import { directoryBytes, planBackupRetention, pruneManagedBackups } from './backup-retention';
 import { readSpaceState, resolveBackupDirectory, saveSpacePolicy, writeSpaceState } from './space-policy';
-import { SpaceSnapshotSchema, type SpaceSnapshot, type SpacePolicy } from '../shared/space';
+import type { CaptureService } from '../capture/service';
+import { AttachmentSpaceSchema, MessageSpaceSchema, SpaceSnapshotSchema, type SpaceSnapshot, type SpacePolicy } from '../shared/space';
 import { WorkflowError } from '../ai/deepseek';
 
-type AttachmentPolicy = { retentionDays: number; maxBytes: number };
-type AttachmentReport = SpaceSnapshot['attachments'];
+type Target = Partial<Pick<CaptureService, 'storagePath' | 'busy' | 'previewAttachmentRetention' | 'cleanAttachments' | 'previewMessageRetention' | 'cleanMessages'>>;
 type Options = {
   directory: string;
   isBusy: () => boolean;
-  attachments: { previewAttachmentRetention(policy: AttachmentPolicy): AttachmentReport; cleanAttachments(policy: AttachmentPolicy): AttachmentReport };
+  attachments: Target & { path?: string };
+  wechat?: Target & { path?: string };
   clearCache: () => Promise<void>;
 };
 const caches = ['Cache', 'Code Cache', 'GPUCache', 'GrShaderCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'ShaderCache'];
-const attachmentPolicy = (policy: SpacePolicy): AttachmentPolicy => ({ retentionDays: policy.attachmentDays, maxBytes: policy.attachmentBudgetMiB * 1024 * 1024 });
+const attachmentPolicy = (policy: SpacePolicy) => ({ attachmentRetentionMode: policy.attachmentRetentionMode, retentionDays: policy.attachmentDays, maxBytes: policy.attachmentBudgetMiB * 1024 * 1024 });
 const MiB = 1024 * 1024;
 
 /** SQLite owns compaction, so existing connections keep referring to the same live database. */
@@ -48,10 +49,37 @@ export function createSpaceManager(options: Options) {
   let running = false, stopped = false;
   let timer: ReturnType<typeof setInterval> | undefined;
   let initial: ReturnType<typeof setTimeout> | undefined;
+  const targets = options.wechat ? [options.attachments, options.wechat] : [options.attachments];
+  function retention(policy: SpacePolicy, clean: boolean) {
+    // Both platforms share capture_blobs and a single budget. The attachment query spans
+    // both accounts, so run it once, counting a shared hash only on its last reference.
+    if (clean && targets.some(target => target.busy?.())) throw new WorkflowError('CONFLICT', '采集仍在进行');
+    const method = clean ? 'cleanAttachments' : 'previewAttachmentRetention';
+    const seen = new Set<string>();
+    let combined: SpaceSnapshot['attachments'] | undefined;
+    for (const target of targets) {
+      const file = target.storagePath ?? target.path;
+      if (file && file !== ':memory:' && seen.has(file)) continue;
+      if (file) seen.add(file);
+      const report = target[method]?.(attachmentPolicy(policy));
+      if (!report) throw new WorkflowError('STORAGE', '采集存储不可用');
+      if (!combined) combined = { ...report };
+      else for (const key of Object.keys(report) as (keyof typeof report)[]) combined[key] += report[key];
+    }
+    const attachments = AttachmentSpaceSchema.parse(combined);
+    const messages = MessageSpaceSchema.parse({});
+    const { messageDays, messageRetentionMode } = policy;
+    for (const target of targets) {
+      const report = target[clean ? 'cleanMessages' : 'previewMessageRetention']?.({ messageDays, messageRetentionMode });
+      if (!report) throw new WorkflowError('STORAGE', '采集原文存储不可用');
+      for (const key of Object.keys(messages) as (keyof typeof messages)[]) messages[key] += report[key];
+    }
+    return { attachments, messages };
+  }
   const snapshot = (): SpaceSnapshot => {
     const state = readSpaceState(directory);
     const backups = planBackupRetention(directory, state.policy);
-    const attachments = options.attachments.previewAttachmentRetention(attachmentPolicy(state.policy));
+    const { attachments, messages } = retention(state.policy, false);
     const warnings = [...backups.warnings];
     if (attachments.overBudgetBytes > 0) warnings.push('部分附件仍用于待处理消息或未完成事项，会继续保留；容量目标不能覆盖保护规则。');
     if (backups.unmanagedBytes > 0) warnings.push('手工备份、旧版排障备份和子目录仅统计，不自动删除。');
@@ -59,7 +87,7 @@ export function createSpaceManager(options: Options) {
       cacheBytes: caches.reduce((sum, name) => sum + directoryBytes(join(directory, name)), 0),
       backupBytes: backups.totalBytes, managedBackupBytes: backups.managedBytes, unmanagedBackupBytes: backups.unmanagedBytes,
       backupCount: backups.count, removableBackupCount: backups.removable.length,
-      removableBackupBytes: backups.removable.reduce((sum, entry) => sum + entry.bytes, 0), attachments, warnings });
+      removableBackupBytes: backups.removable.reduce((sum, entry) => sum + entry.bytes, 0), attachments, messages, warnings });
   };
   const cleanup = async ({ clearCache = false, automatic = false } = {}): Promise<SpaceSnapshot> => {
     if (running || options.isBusy()) throw new WorkflowError('CONFLICT', '请等待当前分析、导入、恢复或更新完成后再清理。');
@@ -67,11 +95,11 @@ export function createSpaceManager(options: Options) {
     if (automatic && !state.policy.enabled) return snapshot();
     running = true;
     try {
-      const attachments = options.attachments.cleanAttachments(attachmentPolicy(state.policy));
+      const { attachments, messages } = retention(state.policy, true);
       const backups = pruneManagedBackups(directory, true);
       const note = compactDatabase(path, directory);
       if (clearCache) await options.clearCache();
-      const result = `已清理 ${backups.deletedCount} 份旧备份、${attachments.selectedAttachments} 个 QQ 附件${clearCache ? '，并清除界面缓存' : ''}。${note ?? ''}${backups.warnings.join('')}`;
+      const result = `已清理 ${backups.deletedCount} 份旧备份、${attachments.selectedAttachments} 个 QQ / 微信附件、${messages.selectedMessages} 条采集消息原文${clearCache ? '，并清除界面缓存' : ''}。${note ?? ''}${backups.warnings.join('')}`;
       writeSpaceState(directory, { ...state, lastRunAt: new Date().toISOString(), lastResult: result });
       return snapshot();
     } catch (error) {

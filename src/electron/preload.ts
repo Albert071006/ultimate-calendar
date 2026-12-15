@@ -2,8 +2,8 @@ import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'ele
 import { AccountStateSchema } from '../shared/account';
 import { CaptureSnapshotSchema } from '../shared/capture';
 import { UpdateStateSchema } from '../shared/update';
-import { ChangedEventSchema, NavigateEventSchema, type DesktopAPI } from '../shared/contracts';
-import { requests, responses, type Method } from './protocol';
+import { QuitStateSchema, type QuitState, ChangedEventSchema, NavigateEventSchema, type DesktopAPI } from '../shared/contracts';
+import { quitChannels, cancelQuitResponse, requests, responses, type Method } from './protocol';
 
 async function invoke(method: Method, input?: unknown): Promise<unknown> {
   const parsed = requests[method].safeParse(input);
@@ -43,6 +43,15 @@ const api = {
       return invoke('resourceRegister', { paths });
     } catch { return Promise.resolve({ ok: false, error: { code: 'VALIDATION', message: '请从文件资源管理器拖入本机资料文件', retryable: false } }); }
   },
+  onQuitState: (listener: (state: QuitState) => void) => {
+    const handler = (_event: IpcRendererEvent, value: unknown) => {
+      const state = QuitStateSchema.safeParse(value);
+      if (state.success) listener(state.data);
+    };
+    ipcRenderer.on(quitChannels.state, handler);
+    return () => ipcRenderer.removeListener(quitChannels.state, handler);
+  },
+  cancelQuit: async () => cancelQuitResponse.parse(await ipcRenderer.invoke(quitChannels.cancel)),
   spaceSnapshot: () => invoke('spaceSnapshot'), spaceConfigure: (request: unknown) => invoke('spaceConfigure', request), spaceCleanup: (request: unknown) => invoke('spaceCleanup', request),
   updateSnapshot: () => invoke('updateSnapshot'), checkForUpdates: () => invoke('checkForUpdates'), downloadUpdate: () => invoke('downloadUpdate'), installUpdate: () => invoke('installUpdate'),
   onUpdateChanged: (listener: Parameters<DesktopAPI['onUpdateChanged']>[0]) => { const handler = (_event: IpcRendererEvent, value: unknown) => { const parsed = UpdateStateSchema.safeParse(value); if (parsed.success) listener(parsed.data); }; ipcRenderer.on('planner:update-changed', handler); return () => ipcRenderer.removeListener('planner:update-changed', handler); },

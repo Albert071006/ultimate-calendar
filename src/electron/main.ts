@@ -1,3 +1,5 @@
+import { createQuitController } from './quit';
+import { cancelQuitRequest, quitChannels } from './protocol';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, safeStorage, session, shell, Tray, type IpcMainInvokeEvent, type IpcMainEvent } from 'electron';
 import { join, basename, extname } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -55,7 +57,7 @@ const APP_ID = edition.appId; app.setAppUserModelId(APP_ID);
 let window: BrowserWindow | null = null; let tray: Tray | null = null; let repository: Repository | null = null;
 let quitting = false; let timer: ReturnType<typeof setInterval> | undefined; let navigationReady = false;
 let backupClosing = false, backupDrained = false;
-let quiesceForBackup: (() => Promise<void>) | undefined;
+let quiesceForBackup: (() => Promise<boolean>) | undefined;
 let pendingNavigation: NavigateEvent | null = null;
 let stopAccount: (() => void) | undefined;
 let stopAllowance: (() => void) | undefined;
@@ -109,8 +111,8 @@ else {
       if (!backupClosing) {
         backupClosing = true;
         void (async () => {
-          await quiesceForBackup?.();
-          try { await flushAutomaticBackups(repository!); } catch { /* Database commits remain saved; retry the daily backup next time. */ }
+          if (quiesceForBackup && !await quiesceForBackup()) return;
+          if (!quiesceForBackup) await flushAutomaticBackups(repository!);
           backupDrained = true; app.quit();
         })().catch(() => {
           backupClosing = false; quitting = false;
@@ -268,8 +270,8 @@ async function start() {
   });
   stopUpdates = updates.stop;
   const space = createSpaceManager({ directory: data,
-    isBusy: () => activeRequests > 0 || activeWorkflows > 0 || capture.busy() || wechat.busy() || modelQueue.busy() || updates.isInstalling(),
-    attachments: capture, clearCache: () => session.defaultSession.clearCache(),
+    isBusy: () => backupClosing || activeRequests > 0 || activeWorkflows > 0 || capture.busy() || wechat.busy() || modelQueue.busy() || updates.isInstalling(),
+    attachments: capture, wechat, clearCache: () => session.defaultSession.clearCache(),
   });
   stopSpace = space.stop;
   const resources = createNativeResourceHost(data, () => window!);
@@ -374,19 +376,38 @@ async function start() {
     // Chromium's native save dialog is opened only by the user-triggered template Blob download.
     item.setSaveDialogOptions({ title: '保存课表 CSV 模板', defaultPath: join(app.getPath('documents'), '终极日历课表模板.csv'), filters: [{ name: 'CSV 模板', extensions: ['csv'] }], properties: ['showOverwriteConfirmation'] });
   });
+  let reminderChecks = 0;
   const updateMethods = new Set(['updateSnapshot', 'checkForUpdates', 'downloadUpdate', 'installUpdate']);
-  quiesceForBackup = async () => {
-    const deadline = Date.now() + 25_000;
-    while (activeRequests || activeWorkflows || capture.busy() || wechat.busy()) {
-      if (Date.now() >= deadline) throw Error('等待正在进行的操作完成');
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    suspendCaptures(); stopAllowance?.();
-    if (timer) clearInterval(timer);
-  };
+  const quit = createQuitController({
+    begin() { capture.beginDrain(); wechat.beginDrain(); },
+    resume() {
+      backupClosing = false; quitting = false;
+      capture.cancelDrain(); wechat.cancelDrain();
+    },
+    operations: () => [
+      capture.activeOperation(), wechat.activeOperation(),
+      reminderChecks ? '正在完成提醒检查' : null,
+      activeRequests ? '正在完成本机操作' : null,
+      activeWorkflows || modelQueue.busy() ? '正在完成分析' : null,
+      space.isRunning() ? '正在完成空间清理' : null,
+    ].filter((value): value is string => !!value),
+    publish(state) {
+      if (window && !window.isDestroyed()) window.webContents.send(quitChannels.state, state);
+    },
+    reveal() {
+      if (window && !window.isDestroyed() && (!window.isVisible() || window.isMinimized())) showWindow();
+    },
+    async save() {
+      suspendCaptures();
+      try { await flushAutomaticBackups(repo, 600_000); } catch { /* Committed data remains safe. Retry the daily backup next start. */ }
+    },
+  });
+  quiesceForBackup = quit.run;
+  ipcMain.handle(quitChannels.cancel, (event, input: unknown) =>
+    trustedCaller(actual(event), owner()) && cancelQuitRequest.safeParse(input).success && quit.cancel());
   for (const method of methods) ipcMain.handle(`planner:${method}`, (event, input: unknown) => dispatchRequest(method, input, actual(event), owner(), {
     [method]: async (request: unknown) => {
-      if (backupClosing) throw new WorkflowError('CONFLICT', '日历正在退出，请稍候');
+      if (backupClosing && !updateMethods.has(method)) throw new WorkflowError('CONFLICT', '日历正在退出，请稍候');
       const handler = api[method] as (value: unknown) => Promise<unknown>;
       if (updateMethods.has(method)) return handler(request);
       if (updates.isInstalling()) throw new WorkflowError('CONFLICT', '正在备份并准备重启更新，请稍候再操作。');
@@ -415,14 +436,17 @@ async function start() {
   const noticeFile = join(data, 'tray-notice-seen'); let noticeSeen = false;
   try { noticeSeen = (await readFile(noticeFile, 'utf8')) === 'yes'; } catch { /* first close */ }
   window.on('close', event => {
-    if (quitting || !repo.snapshot().settings.closeToTray) return;
+    if (backupDrained) return;
+    if (backupClosing) { event.preventDefault(); return; }
+    if (quitting || !repo.snapshot().settings.closeToTray) { event.preventDefault(); app.quit(); return; }
     event.preventDefault(); window!.hide();
     if (!noticeSeen) { noticeSeen = true; void writeFile(noticeFile, 'yes').catch(() => {}); const notification = new Notification({ title: '终极日历仍在托盘运行', body: '提醒仅在应用运行时工作。右键托盘图标选择“退出”可停止运行。', icon }); notification.on('click', showWindow); notification.show(); }
   });
   window.on('closed', () => { window = null; if (!quitting) app.quit(); });
-  window.on('focus', () => { void account.refresh(); });
+  window.on('focus', () => { if (!quitting) void account.refresh(); });
   const scheduler = createReminderScheduler(repo, join(data, 'reminder-cursor.json')); await scheduler.initialize(); acknowledgeReminders = scheduler.acknowledge; let lastTick = Date.now(); let reminderFailureShown = false;
   const check = async (catchUp: boolean) => {
+    reminderChecks++;
     try {
       const reminders = await scheduler.check(nowInstant()); reminderFailureShown = false; if (!reminders.length) return;
       const newReminders = reminders.filter(r => !missed.has(r.id)); if (!newReminders.length) return;
@@ -432,6 +456,7 @@ async function start() {
         notification.on('click', () => navigate({ entity: reminder.refKind, id: reminder.refId })); notification.show(); await scheduler.acknowledge([reminder.id]);
       }
     } catch { if (!reminderFailureShown) { reminderFailureShown = true; startupNotice = { title: '提醒检查未完成', message: '尚未展示的提醒已保留。请检查数据目录空间与写入权限；修复后会再次检查。' }; void showRetainedSummary(); } }
+    finally { reminderChecks--; }
   };
   await check(true);
   const allowance = startAllowanceScheduler({ ledger: localLedger,
@@ -442,8 +467,8 @@ async function start() {
     },
   });
   stopAllowance = allowance.stop;
-  timer = setInterval(() => { const catchUp = Date.now() - lastTick > 90_000; lastTick = Date.now(); void check(catchUp); }, 30_000);
-  powerMonitor.on('resume', () => { lastTick = Date.now(); allowance.check(); void check(true); void account.refresh({ force: true, balanceOnly: true }); });
+  timer = setInterval(() => { if (quitting) return; const catchUp = Date.now() - lastTick > 90_000; lastTick = Date.now(); void check(catchUp); }, 30_000);
+  powerMonitor.on('resume', () => { if (quitting) return; lastTick = Date.now(); allowance.check(); void check(true); void account.refresh({ force: true, balanceOnly: true }); });
   applyAutoLaunch(repo.snapshot().settings.autoLaunch);
   account.start();
   updates.start();

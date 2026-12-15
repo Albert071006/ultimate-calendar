@@ -1,3 +1,4 @@
+import { QuitProgress } from './components/QuitProgress';
 import { FocusProvider } from './focus/FocusProvider';
 import { FocusPanel, PlannerToast } from './focus/TimerViews';
 import { useEffect, useRef, useState } from "react";
@@ -216,6 +217,7 @@ export function App(props: { api?: DesktopAPI; client?: PlannerClient; host?: Ho
         </>
       )}
       <FocusPanel ui={ui} />
+      <QuitProgress host={host} />
     </div></FocusProvider></FeedbackContext.Provider>
   );
 }

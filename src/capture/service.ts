@@ -21,6 +21,7 @@ function unreadWechatAttachments(items: StoredCaptureAttachment[], retryable: bo
   return `本次未继续请求 AI。${details}。${retryable ? '系统会稍后自动检查。' : '请处理附件后重试此批。'}`.slice(0, 2000);
 }
 export type CaptureBridge = Pick<ReadOnlyBridge, 'start' | 'stop' | 'getGroups' | 'rememberMessage' | 'getReferencedMessage' | 'getForward'> & {
+  pauseReconnect?(paused: boolean): void;
   history(groupId: string, cursor?: string | null, count?: number, window?: WechatHistoryWindow): Promise<Awaited<ReturnType<ReadOnlyBridge['history']>> & { latestCursor?: string | null }>;
   getImage(...args: Parameters<ReadOnlyBridge['getImage']>): Promise<CaptureAttachmentLocation>;
   getFileUrl(...args: Parameters<ReadOnlyBridge['getFileUrl']>): Promise<CaptureAttachmentLocation>;
@@ -86,7 +87,7 @@ export function createCaptureService(options: {
   let offPeakWake: ReturnType<typeof setTimeout> | null = null; let offPeakWakeAt = 0;
   let manualAnalyzeRequested = false; let manualThrough: string | undefined; let manualGeneration = 0;
   const manualBatchIds = new Set<string>();
-  let running = false; let historyRunning = false; let stopped = false; let suspended = false; let connectionGeneration = 0;
+  let draining = false; let running = false; let historyRunning = false; let stopped = false; let suspended = false; let connectionGeneration = 0;
   let credentialGeneration = 0; let credentialsConfigured: boolean | null = null;
   let lastWechatPoll = 0;
   let lastWechatMediaRetry = 0;
@@ -107,6 +108,7 @@ export function createCaptureService(options: {
     catch { error = '有一条消息格式无法保存，已保留采集连接；请检查历史补采状态'; emit(); }
   }
   async function connect(request: { token?: string; detect?: boolean; accountCandidateId?: string } = {}): Promise<z.infer<typeof CaptureSnapshotSchema>> {
+    if (draining || stopped || suspended) return snapshot();
     if (request.accountCandidateId !== undefined) {
       if (platform !== 'wechat') throw new WorkflowError('VALIDATION', '仅微信采集支持选择本机账号目录');
       if (store.config().accountId) throw new WorkflowError('VALIDATION', '当前已绑定微信账号，请先解除原账号绑定后再切换账号');
@@ -140,6 +142,7 @@ export function createCaptureService(options: {
           emit(); if (becameOnline && store.config().enabled) void backfill();
         },
       });
+      if (draining) bridge.pauseReconnect?.(true);
       await bridge.start(); emit(); return snapshot();
     })();
     try { return await connectPromise; } finally {
@@ -191,7 +194,7 @@ export function createCaptureService(options: {
     return true; // The regular tick picks up the restored batch after the sync callback returns.
   }
   async function backfill() {
-    if (historyRunning || stopped || suspended || !bridge || !health?.online || !store.config().enabled) return;
+    if (draining || historyRunning || stopped || suspended || !bridge || !health?.online || !store.config().enabled) return;
     historyRunning = true; const client = bridge;
     if (platform === 'wechat') lastWechatPoll = Date.now();
     try {
@@ -335,7 +338,7 @@ export function createCaptureService(options: {
     offPeakWake = delay ? setTimeout(() => { offPeakWake = null; offPeakWakeAt = 0; void tick(); }, delay) : null;
   }
   async function tick() {
-    if (running || stopped || suspended || connectPromise) return;
+    if (draining || running || stopped || suspended || connectPromise) return;
     scheduleOffPeakWake();
     const config = store.config(); if (!config.analysisEnabled) return;
     running = true;
@@ -346,7 +349,7 @@ export function createCaptureService(options: {
       store.sealBatches({ force, now: at });
       // Keep the override for the batches in this manual run, including unfinished slices.
       if (force) { manualThrough = at; manualAnalyzeRequested = false; }
-      for (let n = 0; n < 5 && !stopped && !suspended && store.config().analysisEnabled; n++) {
+      for (let n = 0; n < 5 && !draining && !stopped && !suspended && store.config().analysisEnabled; n++) {
         // Messages that arrived during the previous AI request can join the next turn.
         if (n > 0) store.sealBatches();
         const claimAt = nowInstant();
@@ -417,11 +420,11 @@ export function createCaptureService(options: {
         }
         emit();
       }
-      if (paidAnalysisPaused() && store.config().analysisEnabled && generation === manualGeneration && !stopped && !suspended) {
+      if (!draining && paidAnalysisPaused() && store.config().analysisEnabled && generation === manualGeneration && !stopped && !suspended) {
         const retryMedia = platform === 'wechat' && !!health?.online && Date.now() - lastPeakMediaRetry >= 120_000;
         if (retryMedia) lastPeakMediaRetry = Date.now();
         for (const { message, attachment } of store.pendingAttachmentReads(!!health?.online, retryMedia)) {
-          if (generation !== manualGeneration || !store.config().analysisEnabled || !paidAnalysisPaused() || stopped || suspended) break;
+          if (draining || generation !== manualGeneration || !store.config().analysisEnabled || !paidAnalysisPaused() || stopped || suspended) break;
           if (permitted(message.accountId, message.groupId, false)) await processAttachment(message, attachment);
         }
       }
@@ -429,10 +432,11 @@ export function createCaptureService(options: {
     finally { running = false; emit(); if (generation !== manualGeneration) void tick(); }
   }
   return {
-    snapshot, connect, configure, credentialsChanged, resumeAfterCloudKeySync, groups: getGroups,
+    storagePath: store.path, snapshot, connect, configure, credentialsChanged, resumeAfterCloudKeySync, groups: getGroups,
     async start() {
-      stopped = false; suspended = false;
+      stopped = false; suspended = false; draining = false;
       if (!timer) timer = setInterval(() => {
+        if (draining || suspended || stopped) return;
         if (platform === 'wechat' && Date.now() - lastWechatMediaRetry >= 120_000) {
           lastWechatMediaRetry = Date.now(); store.retryWaitingAttachments();
         }
@@ -445,6 +449,29 @@ export function createCaptureService(options: {
       }, 5000);
       const config = store.config(), stats = store.stats();
       if ((config.enabled || config.analysisEnabled && (stats.pendingBatches > 0 || stats.pendingMessages > 0)) && (platform === 'wechat' || await options.credentials.get())) await connect();
+    },
+    beginDrain() {
+      draining = true;
+      bridge?.pauseReconnect?.(true);
+      if (offPeakWake) clearTimeout(offPeakWake);
+      offPeakWake = null; offPeakWakeAt = 0;
+    },
+    cancelDrain() {
+      if (!draining) return;
+      draining = false;
+      bridge?.pauseReconnect?.(false);
+      if (stopped || suspended) return;
+      if (store.config().enabled && health?.online) void backfill();
+      if (store.config().enabled && !health && !running && !historyRunning && !connectPromise) {
+        void connect().catch(() => { error = `${platformName}暂时无法重新连接`; emit(); });
+      }
+      void tick();
+    },
+    activeOperation() {
+      const name = platform === 'qq' ? ' QQ ' : platformName;
+      if (running) return `正在完成${name}群消息分析`;
+      if (historyRunning) return `正在完成${name}历史补采`;
+      return connectPromise ? `正在连接${name}采集组件` : null;
     },
     stop() { stopped = true; suspended = true; ++connectionGeneration; clearManualAnalysis(); if (timer) clearInterval(timer); timer = null; if (offPeakWake) clearTimeout(offPeakWake); offPeakWake = null; offPeakWakeAt = 0; if (notifyTimer) clearTimeout(notifyTimer); notifyTimer = null; bridge?.stop(); },
     busy: () => running || historyRunning || !!connectPromise,
@@ -483,6 +510,13 @@ export function createCaptureService(options: {
       return { ...page, items: page.items.map(c => ({ id: c.id, locator: c.location, text: c.text, imageDataUrl: c.imageDataUrl && ImageDataUrlSchema.safeParse(c.imageDataUrl).success ? c.imageDataUrl : null, status: c.status, error: c.error })) };
     },
     cleanup(request: Parameters<CaptureStore['cleanup']>[0]) { if (running || historyRunning) throw new WorkflowError('CONFLICT', '请等待当前采集/分析完成后再清理'); store.cleanup(request); options.onPlannerChanged?.(); emit(); return snapshot(); },
+    previewMessageRetention: store.previewMessageRetention,
+    cleanMessages(policy: Parameters<CaptureStore['cleanMessages']>[0]) {
+      if (running || historyRunning || connectPromise) throw new WorkflowError('CONFLICT', '请等待采集结束后再清理原文');
+      const result = store.cleanMessages(policy);
+      if (result.selectedMessages) { options.onPlannerChanged?.(); emit(); }
+      return result;
+    },
     previewAttachmentRetention: store.previewAttachmentRetention,
     cleanAttachments(policy: Parameters<CaptureStore['cleanAttachments']>[0]) {
       if (running || historyRunning || connectPromise) throw new WorkflowError('CONFLICT', '请等待当前采集/分析完成后再清理附件');

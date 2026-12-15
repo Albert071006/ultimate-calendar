@@ -57,3 +57,7 @@ export const responses = {
 } as const;
 export type Method = keyof typeof requests;
 export const methods = Object.keys(requests) as Method[];
+
+export const quitChannels = { state: 'planner:quit-state', cancel: 'planner:cancel-quit' } as const;
+export const cancelQuitRequest = z.undefined();
+export const cancelQuitResponse = z.boolean();

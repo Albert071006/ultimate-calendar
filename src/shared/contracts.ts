@@ -554,8 +554,16 @@ export const LocalSourceEvidenceSchema = z.strictObject({ sourceId: IdSchema, ma
 export const NavigateEventSchema = z.strictObject({ entity: EntityKindSchema, id: IdSchema });
 export type NavigateEvent = z.infer<typeof NavigateEventSchema>;
 /** Only this narrow asynchronous surface may cross the sandboxed renderer/preload boundary. */
+export const QuitStateSchema = z.strictObject({
+  quitting: z.boolean(), phase: z.enum(['idle', 'draining', 'backing-up']),
+  operations: z.array(z.string()), startedAt: InstantSchema.nullable(),
+});
+export type QuitState = z.infer<typeof QuitStateSchema>;
+
 export interface DesktopAPI extends importCaptureAPI, ResourceDesktopAPI, Partial<PlanImportDesktopAPI>, Partial<PlanExportDesktopAPI>, Partial<BusyExportDesktopAPI>, Partial<SourceAttachmentDesktopAPI> {
   localSourceEvidence(request: z.input<typeof LocalSourceEvidenceRequestSchema>): Promise<ApiResult<z.infer<typeof LocalSourceEvidenceSchema>>>;
+  onQuitState?(listener: (state: QuitState) => void): () => void;
+  cancelQuit?(): Promise<boolean>;
   spaceSnapshot(): Promise<ApiResult<import('./space').SpaceSnapshot>>;
   spaceConfigure(policy: import('./space').SpacePolicy): Promise<ApiResult<import('./space').SpaceSnapshot>>;
   spaceCleanup(request: { clearCache: boolean }): Promise<ApiResult<import('./space').SpaceSnapshot>>;

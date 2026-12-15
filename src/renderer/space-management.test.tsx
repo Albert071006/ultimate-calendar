@@ -3,7 +3,7 @@ import { renderWithFeedback as render } from '../../tests/feedback-host';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import type { HostCapabilities } from '../shared/client';
-import { SpacePolicySchema, type SpaceSnapshot } from '../shared/space';
+import { MessageSpaceSchema, SpacePolicySchema, type SpaceSnapshot } from '../shared/space';
 import { SpaceManagement } from './components/SpaceManagement';
 
 afterEach(cleanup);
@@ -13,6 +13,7 @@ function setup(value: Partial<SpaceSnapshot> = {}) {
     policy: SpacePolicySchema.parse({}), backupDirectory: 'C:\\Synthetic\\Documents\\终极日历\\备份', databaseBytes: 180 * MiB, reusableBytes: 4 * MiB, cacheBytes: 3 * MiB,
     backupBytes: 600 * MiB, managedBackupBytes: 400 * MiB, unmanagedBackupBytes: 200 * MiB,
     backupCount: 6, removableBackupCount: 2, removableBackupBytes: 100 * MiB,
+    messages: MessageSpaceSchema.parse({}),
     attachments: { totalBytes: 160 * MiB, eligibleBytes: 100 * MiB, protectedBytes: 60 * MiB, reclaimableBytes: 80 * MiB, remainingBytes: 80 * MiB,
       selectedAttachments: 4, protectedAttachments: 2, overBudgetBytes: 0 },
     lastRunAt: null, lastResult: null, warnings: [], ...value,
@@ -92,4 +93,16 @@ describe('space management', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('标注范围'));
     expect(api.spaceConfigure).not.toHaveBeenCalled();
   });
+});
+
+it('provides independent message and attachment modes with day shortcuts', async () => {
+  const { api, host } = setup({ messages: MessageSpaceSchema.parse({ totalMessages: 5, selectedMessages: 2 }) });
+  render(<SpaceManagement host={host} />);
+  await screen.findByText(/共 5 条，可清理 2 条/);
+  fireEvent.change(screen.getByLabelText('QQ / 微信附件保留方式'), { target: { value: 'never' } });
+  fireEvent.change(screen.getByLabelText('采集消息原文保留方式'), { target: { value: 'days' } });
+  fireEvent.click(screen.getByRole('button', { name: '采集消息原文保留7天' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存清理规则' }));
+  await screen.findByText('清理规则已保存。');
+  expect(api.spaceConfigure).toHaveBeenCalledWith(expect.objectContaining({ attachmentRetentionMode: 'never', messageRetentionMode: 'days', messageDays: 7 }));
 });

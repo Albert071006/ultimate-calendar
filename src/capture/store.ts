@@ -13,7 +13,7 @@ import {
 } from '../shared/capture';
 import { nowInstant } from '../domain/time';
 import { openDatabase } from '../storage/database';
-import { planAttachmentRetention, applyAttachmentRetention, type AttachmentRetentionPolicy } from './retention';
+import { planMessageRetention, applyMessageRetention, type MessageRetentionPolicy, planAttachmentRetention, applyAttachmentRetention, type AttachmentRetentionPolicy } from './retention';
 import { cleanStoredEvidence, deletedCaptureEvidence } from './evidence-cleanup';
 import { checkpointExcludedMessage, isAddressedElsewhere, recipientContext, recoversWeChatMentions } from './recipients';
 
@@ -790,6 +790,10 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
     findExtraction(hash: string, extractorVersion: string): { attachment: StoredCaptureAttachment; chunks: CaptureChunk[] } | null {
       const row = db.prepare(`SELECT a.payload FROM capture_attachments a JOIN capture_messages m ON m.id=a.message_id WHERE a.hash=? AND json_extract(a.payload,'$.extractorVersion')=? AND json_extract(a.payload,'$.status')='ready' AND ${scope('m.account_id')} ORDER BY a.rowid LIMIT 1`).get(hash, extractorVersion);
       const value = parsePayload(row, StoredAttachmentSchema); return value ? { attachment: value, chunks: chunks(value.id) } : null;
+    },
+    previewMessageRetention(policy: MessageRetentionPolicy) { return planMessageRetention(db, policy, platform).summary; },
+    cleanMessages(policy: MessageRetentionPolicy) {
+      return transaction(() => applyMessageRetention(db, planMessageRetention(db, policy, platform)));
     },
     previewAttachmentRetention(policy: AttachmentRetentionPolicy) { return planAttachmentRetention(db, policy).summary; },
     cleanAttachments(policy: AttachmentRetentionPolicy) {

@@ -87,6 +87,7 @@ export class ReadOnlyBridge {
   #health: BridgeHealth = { state: 'stopped', connected: false, online: false, accountId: null, maskedAccount: null, nickname: null, lastEventAt: null, error: null };
   #pending = new Map<string, Pending>();
   #sources = new Map<string, Source>();
+  #reconnectPaused = false;
   #reconnect: ReturnType<typeof setTimeout> | null = null;
   #healthTimer: ReturnType<typeof setInterval> | null = null;
   #verifying: Promise<void> | null = null;
@@ -178,8 +179,13 @@ export class ReadOnlyBridge {
       this.#scheduleReconnect();
     });
   }
+  pauseReconnect(paused: boolean) {
+    this.#reconnectPaused = paused;
+    if (paused && this.#reconnect) { clearTimeout(this.#reconnect); this.#reconnect = null; }
+    if (!paused && !this.#socket) this.#scheduleReconnect();
+  }
   #scheduleReconnect(): void {
-    if (!this.#active || this.#reconnect) return;
+    if (!this.#active || this.#reconnectPaused || this.#reconnect) return;
     const delay = Math.min(this.#options.reconnectMaxMs ?? 30_000, (this.#options.reconnectMinMs ?? 1_000) * 2 ** Math.min(this.#failures++, 12));
     this.#reconnect = setTimeout(() => { this.#reconnect = null; this.#open(); }, delay);
     this.#reconnect.unref();

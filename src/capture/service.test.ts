@@ -475,3 +475,29 @@ describe('capture orchestration against real local OneBot websocket', () => {
     expect(store.listMessages().items[0]?.attachments[0]).toMatchObject({ status: 'too-large', error: '附件超过自动下载的大小上限' });
   });
 });
+
+it('finishes the current request during drain and resumes the next batch only after cancellation', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const fetcher = vi.fn(async () => { await gate; return successfulAnalysis(); });
+  const { service, store, send, actions } = await setup(fetcher);
+  await service.configure({ ...store.config(), enabled: true, groupIds: ['200'] });
+  send('first'); send('second');
+  await waitFor(() => store.stats().messages === 2 && !service.busy());
+  store.sealBatches({ force: true, maxMessages: 1 });
+  store.saveConfig({ ...store.config(), analysisEnabled: true });
+  service.action({ action: 'analyze' });
+  await waitFor(() => fetcher.mock.calls.length === 1);
+  service.beginDrain();
+  expect(service.activeOperation()).toMatch(/QQ.*分析/);
+  release();
+  await waitFor(() => !service.busy());
+  expect(service.activeOperation()).toBeNull();
+  expect(store.stats().pendingBatches).toBe(1);
+  const count = actions.length;
+  await service.connect(); service.action({ action: 'backfill' });
+  expect(actions).toHaveLength(count);
+  service.cancelDrain();
+  await waitFor(() => !service.busy() && store.stats().pendingBatches === 0);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});

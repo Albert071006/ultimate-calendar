@@ -14,7 +14,7 @@ const time = '2026-10-23T12:00:00+08:00';
 const oldMessage = { id: 'old-message', accountId: '10001', groupId: 'g1', messageId: 'raw-old', groupName: '旧账号群', senderName: '旧群成员', sentAt: time, importedAt: time, text: '旧账号原文', changed: false, deleted: false,
   attachments: [{ id: 'old-attachment', name: '旧账号附件.txt', kind: 'file' as const, status: 'ready' as const, size: 8, error: null, chunkCount: 1 }] };
 const oldPage = { items: [oldMessage], total: 1, offset: 0, limit: 30 };
-function fixture(initial?: Partial<CaptureSnapshot>, reference?: NonNullable<Source['captureRef']>, modalities?: string[] | null, scope: 'local' | 'cloud' = 'local', platform: 'qq' | 'wechat' = 'qq') {
+function fixture(initial?: Partial<CaptureSnapshot>, reference?: NonNullable<Source['captureRef']>, modalities?: string[] | null, scope: 'local' | 'cloud' = 'local', platform: 'qq' | 'wechat' = 'qq', openSpace?: () => void) {
   let state = CaptureSnapshotSchema.parse({ config: { accountId: '10001', groupIds: [], enabled: false }, connection: 'online', accountLabel: 'QQ 1***1', accountName: '测试同学', error: null,
     lastReceivedAt: null, credentialConfigured: true,
     stats: { messages: 0, attachments: 0, attachmentBytes: 0, pendingMessages: 0, batches: 0, pendingBatches: 0, uncertainBatches: 0, failedAttachments: 0 }, coverage: [], ...initial });
@@ -48,7 +48,8 @@ function fixture(initial?: Partial<CaptureSnapshot>, reference?: NonNullable<Sou
     api.onWechatCaptureChanged = api.onCaptureChanged;
     api.onCaptureChanged = vi.fn(() => { throw Error('WeChat must not subscribe to QQ'); });
   }
-  const view = render(<CapturePage platform={platform} ui={{ client: api, host: api, ...(modalities !== undefined || scope === 'cloud' ? { snapshot: { settings: { model: 'test-model' }, keyStatus: { scope } } } : {}) } as unknown as PlannerUI} initialReference={reference} />);
+  if (openSpace) api.spaceSnapshot = vi.fn();
+  const view = render(<CapturePage openSpace={openSpace} platform={platform} ui={{ client: api, host: api, ...(modalities !== undefined || scope === 'cloud' ? { snapshot: { settings: { model: 'test-model' }, keyStatus: { scope } } } : {}) } as unknown as PlannerUI} initialReference={reference} />);
   const update = (next: Partial<CaptureSnapshot>) => { state = CaptureSnapshotSchema.parse({ ...state, ...next }); };
   return { api, config, connect, action, clear, unmount: view.unmount, state: () => structuredClone(state), update,
     push(next: CaptureSnapshot) { act(() => listener(next)); }, emit(next: Partial<CaptureSnapshot>) { update(next); act(() => listener(state)); } };
@@ -453,4 +454,19 @@ describe('WeChat capture page', () => {
     expect(await screen.findByText('微信 已在线')).toBeTruthy();
     expect(screen.queryByRole('radiogroup', { name: '本机微信账号列表' })).toBeNull();
   });
+});
+
+it.each(['qq', 'wechat'] as const)('links %s cleanup rules whenever local space management is available', async platform => {
+  const open = vi.fn();
+  const local = fixture({ platform }, undefined, undefined, 'local', platform, open);
+  fireEvent.click(await screen.findByRole('button', { name: '管理原文与附件自动清理规则' }));
+  expect(open).toHaveBeenCalledOnce();
+  local.unmount();
+  const cloud = fixture({ platform }, undefined, undefined, 'cloud', platform, open);
+  fireEvent.click(await screen.findByRole('button', { name: '管理原文与附件自动清理规则' }));
+  expect(open).toHaveBeenCalledTimes(2);
+  cloud.unmount();
+  fixture({ platform }, undefined, undefined, 'local', platform);
+  await screen.findByText('本机原文与附件');
+  expect(screen.queryByRole('button', { name: '管理原文与附件自动清理规则' })).toBeNull();
 });

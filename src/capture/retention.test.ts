@@ -58,6 +58,7 @@ describe('attachment retention', () => {
 
   it.each(['pending', 'preparing', 'requesting', 'uncertain', 'result-ready', 'failed'])('protects %s batches even when over budget', batchStatus => {
     const { store, add, status } = setup(); const a = add('protected'); status(a.batchId, batchStatus);
+    expect(store.cleanMessages({ messageRetentionMode: 'after-analysis' })).toMatchObject({ protectedMessages: 1, selectedMessages: 0 });
     const result = store.cleanAttachments({ ...policy, maxBytes: 1 });
     expect(result).toMatchObject({ selectedAttachments: 0, protectedAttachments: 1, reclaimableBytes: 0 });
     expect(result.overBudgetBytes).toBeGreaterThan(0);
@@ -94,6 +95,7 @@ describe('attachment retention', () => {
     insert('task', 'finished', { status: 'done', candidateId: 'c-finished' });
     insert('course', 'course', { title: '合成课程' });
     db.prepare('INSERT INTO ledger_state VALUES(?,?)').run('ledger', '{"synthetic":true}');
+    expect(store.previewMessageRetention({ messageRetentionMode: 'after-analysis' })).toMatchObject({ selectedMessages: 1, protectedMessages: 2 });
     const beforeRecords = db.prepare('SELECT * FROM records').all(), beforeLedger = db.prepare('SELECT * FROM ledger_state').all();
     expect(store.cleanAttachments(policy)).toMatchObject({ selectedAttachments: 1, protectedAttachments: 2 });
     expect(store.readAttachmentBytes(pending.attachmentId)).not.toBeNull();
@@ -113,5 +115,34 @@ describe('attachment retention', () => {
     expect(store.cleanAttachments({ ...policy, maxBytes: total - 1 }).selectedAttachments).toBe(1);
     expect(store.readAttachmentBytes(first.attachmentId)).toBeNull();
     expect(store.readAttachmentBytes(second.attachmentId)).not.toBeNull();
+  });
+});
+
+describe('automatic original retention', () => {
+  it('keeps unbatched, recent and future event evidence, tombstones expired text without deleting its file', () => {
+    const { db, store, add } = setup();
+    const expired = add('expired'), future = add('future'), fresh = add('fresh', recent);
+    db.exec('CREATE TABLE records(kind TEXT,id TEXT,payload TEXT)');
+    const insert = db.prepare('INSERT INTO records VALUES(?,?,?)');
+    insert.run('source', 's', JSON.stringify({ captureRef: { messageId: future.messageId } }));
+    insert.run('candidate', 'c', JSON.stringify({ sourceIds: ['s'], status: 'accepted' }));
+    insert.run('block', 'b', JSON.stringify({ candidateId: 'c', start: '2026-04-01T12:00:00+08:00', completed: false }));
+    const input = { accountId: 'test-account', groupId: 'test-group', messageId: 'waiting', sentAt: old, text: '待分批' };
+    store.ingest([input]);
+    expect(store.cleanAttachments({ ...policy, attachmentRetentionMode: 'never', maxBytes: 1 })).toMatchObject({ selectedAttachments: 0, reclaimableBytes: 0, overBudgetBytes: 0 });
+    expect(store.cleanMessages({}).selectedMessages).toBe(0);
+    const rules = { messageRetentionMode: 'days' as const, messageDays: 30, now };
+    const preview = store.previewMessageRetention(rules);
+    expect(preview).toMatchObject({ totalMessages: 4, protectedMessages: 2, eligibleMessages: 2, selectedMessages: 1 });
+    expect(preview.reclaimableBytes).toBeGreaterThan(0);
+    expect(store.cleanMessages(rules)).toEqual(preview);
+    expect(store.message(expired.messageId)).toMatchObject({ deleted: true, text: '', segments: [], senderId: null, senderName: '' });
+    expect(store.batch(expired.batchId)?.result).toEqual({ cleaned: true });
+    expect(store.readAttachmentBytes(expired.attachmentId)).not.toBeNull();
+    expect(store.ingest([{ ...input, messageId: 'expired' }])).toMatchObject({ duplicates: 1, inserted: 0 });
+    expect(store.message(fresh.messageId)?.deleted).toBe(false);
+    expect(store.cleanMessages({ messageRetentionMode: 'after-analysis', now }).selectedMessages).toBe(1);
+    expect(store.message(future.messageId)?.deleted).toBe(false);
+    expect(store.cleanAttachments({ ...policy, attachmentRetentionMode: 'after-analysis' }).selectedAttachments).toBe(2);
   });
 });

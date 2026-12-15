@@ -204,7 +204,7 @@ describe('Windows collection-only backend', () => {
     value.busy(true); value.dependencies.wait = async () => new Promise<void>(done => { resume = () => { value.busy(false); done(); }; });
     try {
       const mode = await startCollectorMode(value.root, value.dependencies), closing = mode.close();
-      expect(value.stop).toHaveBeenCalledOnce(); expect(value.dispose).toHaveBeenCalledOnce(); expect(value.storeClose).not.toHaveBeenCalled(); expect(value.repoClose).not.toHaveBeenCalled();
+      expect(value.stop).not.toHaveBeenCalled(); expect(value.dispose).not.toHaveBeenCalled(); expect(value.storeClose).not.toHaveBeenCalled(); expect(value.repoClose).not.toHaveBeenCalled();
       resume(); await closing; expect(value.storeClose).toHaveBeenCalledOnce(); expect(value.repoClose).toHaveBeenCalledOnce();
     } finally { rmSync(value.root, { recursive: true, force: true }); }
   });
@@ -249,9 +249,9 @@ describe('WeChat collector lifecycle', () => {
     const value = fixture(), original = value.dependencies.createCaptureService!;
     let wechatBusy = false;
     const state = CaptureSnapshotSchema.parse({ platform: 'wechat', config: { platform: 'wechat', accountId: 'wechat:synthetic-user', groupIds: [] }, connection: 'online', accountLabel: '微信 · test', accountName: '合成账号', error: null, lastReceivedAt: null, credentialConfigured: true, stats: { messages: 0, attachments: 0, attachmentBytes: 0, pendingMessages: 0, batches: 0, pendingBatches: 0, uncertainBatches: 0, failedAttachments: 0 }, coverage: [] });
-    const groups = vi.fn(async () => [{ id: 'test@chatroom', name: '合成微信群' }]), stopWechat = vi.fn();
+    const groups = vi.fn(async () => [{ id: 'test@chatroom', name: '合成微信群' }]), stopWechat = vi.fn(), beginDrain = vi.fn();
     value.dependencies.createCaptureService = options => options.platform === 'wechat'
-      ? { ...original(options), snapshot: () => state, groups, busy: () => wechatBusy, stop: stopWechat }
+      ? { ...original(options), snapshot: () => state, groups, busy: () => wechatBusy, beginDrain, stop: stopWechat }
       : original(options);
     try {
       const mode = await startCollectorMode(value.root, value.dependencies);
@@ -261,10 +261,11 @@ describe('WeChat collector lifecycle', () => {
       expect(value.dependencies.createCaptureStore).toHaveBeenCalledWith(join(value.root, 'planner.sqlite'), { platform: 'wechat' });
       wechatBusy = true;
       const closing = mode.close();
-      expect(stopWechat).toHaveBeenCalledOnce();
+      expect(beginDrain).toHaveBeenCalledOnce();
+      expect(stopWechat).not.toHaveBeenCalled();
       expect(value.storeClose).not.toHaveBeenCalled();
       wechatBusy = false;
-      await closing;
+      await closing; expect(stopWechat).toHaveBeenCalledOnce();
       expect(value.storeClose).toHaveBeenCalledOnce();
       expect(value.repoClose).toHaveBeenCalledOnce();
     } finally { rmSync(value.root, { recursive: true, force: true }); }
