@@ -80,6 +80,46 @@ describe('durable sanitized distilled outbox', () => {
 });
 
 describe('explicit bridge lifecycle', () => {
+  it('counts only matching rows across mixed pages, including rejected projections', () => {
+    const repo = repository(join(folder(), 'source.sqlite'));
+    seed(repo, {}, false); const first = seed(repo); seed(repo, {}, false);
+    seed(repo, { action: '900020002' }); seed(repo, { status: 'ignored' });
+    const last = seed(repo); seed(repo, {}, false);
+    const reader = createCandidateReader(repo.path); cleanups.push(() => reader.close());
+    const a = reader.scan(0, 2), b = reader.scan(a.cursor, 2);
+    expect(a).toMatchObject({ examined: 2, done: false, privacyRejected: 1, localLinks: [{ candidateId: first.id }] });
+    expect(b).toMatchObject({ examined: 1, done: true, localLinks: [{ candidateId: last.id }] });
+    expect(reader.scan(b.cursor, 2)).toMatchObject({ examined: 0, done: true, cursor: b.cursor });
+  });
+
+  it('does not mark an interrupted scan clean when an earlier row changes between ticks', async () => {
+    const path = folder(), repo = repository(join(path, 'source.sqlite')), first = seed(repo);
+    const bridge = createQQCloudBridge({ ...config(path), maxPagesPerTick: 1, scanBatchSize: 1 }, remote());
+    cleanups.push(() => bridge.close());
+    expect(await bridge.once()).toMatchObject({ examined: 1, accepted: 1 });
+    repo.writeInternal({ operationId: crypto.randomUUID(), changes: [
+      { entity: 'candidate', id: first.id, expectedVersion: first.version, values: { title: 'Updated during scan' } },
+    ] });
+    expect(await bridge.once()).toMatchObject({ examined: 0 });
+    expect(await bridge.once()).toMatchObject({ examined: 1, accepted: 1 });
+    expect(await bridge.once()).toMatchObject({ examined: 0 });
+    expect(await bridge.once()).toMatchObject({ examined: 0 });
+  });
+
+  it('skips clean scans but validates sessions and rescans after errors or external commits', async () => {
+    const path = folder(), repo = repository(join(path, 'source.sqlite')), client = remote();
+    seed(repo);
+    const bridge = createQQCloudBridge(config(path), client); cleanups.push(() => bridge.close());
+    expect(await bridge.once()).toMatchObject({ examined: 1, accepted: 1 });
+    expect(await bridge.once()).toMatchObject({ examined: 0, duplicates: 0, issue: null });
+    client.getSession = async () => ({ identity: { ...identity, generation: 2 }, deviceId });
+    expect(await bridge.once()).toMatchObject({ examined: 0, issue: 'identity' });
+    client.getSession = remote().getSession;
+    expect(await bridge.once()).toMatchObject({ examined: 1, issue: null });
+    seed(repo, { title: 'External change' });
+    expect(await bridge.once()).toMatchObject({ examined: 2, accepted: 1 });
+  });
+
   it('sends only a hashed migration hint and accepts only the corresponding legacy UUID receipt', async () => {
     const path = folder(), repo = repository(join(path, 'source.sqlite')), candidate = seed(repo), client = remote();
     let matching = false, now = 1000;

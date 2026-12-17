@@ -56,11 +56,27 @@ export function createEvidenceIndex(path: string) {
       return [...ids].slice(0, 99);
     },
     remember(input: LocalEvidenceLink[]) {
+      if (!input.length) return;
       const links = input.map(value => LocalEvidenceLinkSchema.parse(value));
+      function* rows() {
+        for (const link of links) {
+          const sources = new Set(link.sourceIds);
+          for (const id of new Set([link.distilledId, ...(link.eventId ? [link.eventId] : [])])) {
+            const cloud = distilledSourceId(id);
+            for (const source of sources) yield [cloud, id, link.candidateId, source] as const;
+          }
+        }
+      }
+      const existing = db.prepare('SELECT 1 FROM qq_evidence_links WHERE cloud_source_id=? AND distilled_id=? AND candidate_id=? AND source_id=?');
+      let missing = false;
+      for (const row of rows()) {
+        if (!existing.get(...row)) { missing = true; break; }
+      }
+      if (!missing) return;
       db.exec('BEGIN IMMEDIATE');
       try {
         const insert = db.prepare('INSERT OR IGNORE INTO qq_evidence_links(cloud_source_id,distilled_id,candidate_id,source_id) VALUES(?,?,?,?)');
-        for (const link of links) for (const distilledId of new Set([link.distilledId, ...(link.eventId ? [link.eventId] : [])])) for (const id of new Set(link.sourceIds)) insert.run(distilledSourceId(distilledId), distilledId, link.candidateId, id);
+        for (const row of rows()) insert.run(...row);
         db.exec('COMMIT'); protect(path);
       } catch { db.exec('ROLLBACK'); throw new BridgeFault('storage'); }
     },

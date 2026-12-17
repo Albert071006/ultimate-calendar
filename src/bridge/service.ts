@@ -44,7 +44,10 @@ export function createQQCloudBridge(input: BridgeConfigInput, remote: BridgeTran
     outbox.bind(distilledHash({ source: source.fingerprint, origin: config.origin, identity: config.identity, device: config.deviceId }));
     evidence = createEvidenceIndex(evidenceIndexPath(config.sourceDatabase));
   } catch (error) { evidence?.close(); opened?.close(); source.close(); throw error instanceof BridgeFault ? error : new BridgeFault('storage'); }
-  let running: Promise<BridgeCycle> | undefined; let timer: ReturnType<typeof setInterval> | undefined; let stopped = false; let closed = false;
+  let running: Promise<BridgeCycle> | undefined; let timer: ReturnType<typeof setTimeout> | undefined; let stopped = false; let closed = false;
+  let polling = false;
+  let lastCleanDataVersion: number | null = null;
+  let scanVersion: number | null = null;
   let lifetime = new AbortController();
   function emit(value: BridgeCycle) { try { options.onStatus?.(structuredClone(value)); } catch { /* observer errors never change a durable receipt */ } }
   async function cycle(): Promise<BridgeCycle> {
@@ -53,7 +56,11 @@ export function createQQCloudBridge(input: BridgeConfigInput, remote: BridgeTran
       result.outbox = outbox.stats();
       if (stopped || lifetime.signal.aborted) throw new BridgeFault('stopped');
       let cursor = outbox.cursor();
-      for (let pageNumber = 0; pageNumber < config.maxPagesPerTick; pageNumber++) {
+      const version = source.dataVersion();
+      const idle = cursor === 0 && lastCleanDataVersion === version && !result.outbox.pending && !result.outbox.sending;
+      if (!cursor) scanVersion = version;
+      if (!idle) lastCleanDataVersion = null;
+      for (let pageNumber = 0; !idle && pageNumber < config.maxPagesPerTick; pageNumber++) {
         const page = source.scan(cursor, config.scanBatchSize); cursor = page.done ? 0 : page.cursor;
         // Save private source links before a summary can be sent. Only page.items reaches the transport/outbox.
         const links = page.localLinks.flatMap((link, index) => {
@@ -69,7 +76,11 @@ export function createQQCloudBridge(input: BridgeConfigInput, remote: BridgeTran
         const saved = outbox.enqueue(page.items, config.identity, now(), cursor);
         result.examined += page.examined; result.privacyRejected += page.privacyRejected; result.schemaRejected += page.schemaRejected;
         result.queued += saved.inserted; result.duplicates += saved.duplicates;
-        if (page.done) break;
+        if (page.done) {
+          // A write anywhere in a multi-tick scan may affect a row already passed.
+          if (scanVersion === source.dataVersion()) lastCleanDataVersion = scanVersion;
+          break;
+        }
       }
       if (normalizeBridgeOrigin(remote.origin) !== config.origin) throw new BridgeFault('identity');
       const session = await remote.getSession(); const identity = RemoteIdentitySchema.safeParse(session.identity);
@@ -97,6 +108,7 @@ export function createQQCloudBridge(input: BridgeConfigInput, remote: BridgeTran
       const failed = failure(error); result.issue = failed.status === 409 ? 'identity' : failed.issue;
     }
     try { result.outbox = outbox.stats(); } catch { result.issue = 'storage'; }
+    if (result.issue !== null) lastCleanDataVersion = scanVersion = null;
     emit(result); return result;
   }
   function once(): Promise<BridgeCycle> {
@@ -107,12 +119,16 @@ export function createQQCloudBridge(input: BridgeConfigInput, remote: BridgeTran
     once,
     status: (): OutboxStats => outbox.stats(),
     start() {
-      if (closed) throw new BridgeFault('stopped'); if (timer) return;
-      stopped = false; lifetime = new AbortController();
-      const check = () => { void once().catch(() => { /* a fixed status is emitted by each ordinary cycle */ }); };
-      check(); timer = setInterval(check, config.pollSeconds * 1000);
+      if (closed) throw new BridgeFault('stopped'); if (polling) return;
+      polling = true; stopped = false; lifetime = new AbortController();
+      const { signal } = lifetime;
+      const check = async () => {
+        try { await once(); } catch { /* ordinary cycles report their own status */ }
+        if (!signal.aborted) timer = setTimeout(check, config.pollSeconds * 1000);
+      };
+      void check();
     },
-    async stop() { stopped = true; if (timer) clearInterval(timer); timer = undefined; lifetime.abort(); await running; },
+    async stop() { polling = false; stopped = true; if (timer) clearTimeout(timer); timer = undefined; lifetime.abort(); await running; },
     async close() { if (!closed) { await this.stop(); closed = true; source.close(); outbox.close(); evidence?.close(); } },
   };
 }

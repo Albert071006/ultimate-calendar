@@ -136,7 +136,10 @@ export function createCaptureService(options: {
       ...(platform === 'wechat' && !config.accountId && health?.accountCandidates?.length ? { accountCandidates: health.accountCandidates } : {}),
       connection: state === 'online' ? 'online' : state === 'account-mismatch' ? 'account-changed' : state === 'connecting' ? 'connecting' : state === 'error' ? 'error' : 'disconnected', accountLabel: health?.maskedAccount ?? null, accountName: health?.nickname ?? null, error: (error ?? health?.error)?.replaceAll('QQ', platformName) ?? null, lastReceivedAt, credentialConfigured: platform === 'wechat' ? !!health?.online : options.credentials.status().configured, analysisWaitingForKey: !!store.credentialPause(), stats: store.stats(), coverage: store.listCoverage(config.accountId ?? undefined).filter(item => config.groupIds.includes(item.groupId)) });
   }
-  function emit() { if (!stopped && !notifyTimer) notifyTimer = setTimeout(() => { notifyTimer = null; if (!stopped) options.onChanged?.(snapshot()); }, 200); }
+  function emit() {
+    if (stopped || !options.onChanged) return;
+    if (!notifyTimer) notifyTimer = setTimeout(() => { notifyTimer = null; if (!stopped) options.onChanged?.(snapshot()); }, 200);
+  }
   function clearManualAnalysis() { manualAnalyzeRequested = false; manualThrough = undefined; manualBatchIds.clear(); }
   function permitted(accountId: string, groupId: string, collection = true) { const config = store.config(); return !stopped && !suspended && (!collection || config.enabled) && config.accountId === accountId && config.groupIds.includes(groupId); }
   function ingest(raw: Raw) {
@@ -395,18 +398,20 @@ export function createCaptureService(options: {
     scheduleOffPeakWake();
     const config = store.config(); if (!config.analysisEnabled) return;
     running = true;
+    let changed = false;
+    const previousError = error;
     const generation = manualGeneration;
     try {
       const at = nowInstant();
       const force = !target && manualAnalyzeRequested;
-      if (!target) store.sealBatches({ force, now: at });
+      if (!target && store.sealBatches({ force, now: at }).length) changed = true;
       // Keep the override for the batches in this manual run, including unfinished slices.
-      if (force) { manualThrough = at; manualAnalyzeRequested = false; }
+      if (force) { changed = true; manualThrough = at; manualAnalyzeRequested = false; }
       for (let n = 0; !draining && !stopped && !suspended && store.config().analysisEnabled; n++) {
         const active: Queue | null = !target && queue?.progress.remaining && !queue.progress.paused ? queue : null;
         if (!active && n >= (target ? 1 : 5)) break;
         // Messages that arrived during the previous AI request can join the next turn.
-        if (n > 0 && !queue?.progress.remaining) store.sealBatches();
+        if (n > 0 && !queue?.progress.remaining && store.sealBatches().length) changed = true;
         const claimAt = nowInstant();
         const peak = paidAnalysisPaused();
         let batch = target ? store.claimBatch(claimAt, { batchId: target }) : active ? claimNext(active) : null;
@@ -422,6 +427,7 @@ export function createCaptureService(options: {
         }
         batch ??= store.claimBatch(claimAt, { resultReadyOnly: peak });
         if (!batch) { manualThrough = undefined; break; }
+        changed = true;
         const manual = !!active || !!target || manualBatchIds.has(batch.id) || !!manualThrough && Date.parse(batch.createdAt) <= Date.parse(manualThrough);
         emit();
         let requestCredentialGeneration = credentialGeneration;
@@ -489,11 +495,19 @@ export function createCaptureService(options: {
         if (retryMedia) lastPeakMediaRetry = Date.now();
         for (const { message, attachment } of store.pendingAttachmentReads(!!health?.online, retryMedia)) {
           if (draining || generation !== manualGeneration || !store.config().analysisEnabled || !paidAnalysisPaused() || stopped || suspended) break;
-          if (permitted(message.accountId, message.groupId, false) && allowsCaptureAttachment(resolveCaptureScope(store.config(), message.groupId), attachment)) await processAttachment(message, attachment);
+          if (permitted(message.accountId, message.groupId, false) && allowsCaptureAttachment(resolveCaptureScope(store.config(), message.groupId), attachment)) {
+            changed = true;
+            await processAttachment(message, attachment);
+          }
         }
       }
     } catch { error = 'QQ 分析队列暂时无法更新，请检查本地存储后再试'; }
-    finally { running = false; emit(); if (generation !== manualGeneration) void tick(); }
+    finally {
+      running = false;
+      if (error !== previousError) changed = true;
+      if (changed) emit();
+      if (generation !== manualGeneration) void tick();
+    }
   }
   return {
     storagePath: store.path, snapshot, connect, configure, credentialsChanged, resumeAfterCloudKeySync, groups: getGroups,

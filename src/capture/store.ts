@@ -184,6 +184,7 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
       id TEXT PRIMARY KEY, message_id TEXT NOT NULL REFERENCES capture_messages(id) ON DELETE CASCADE,
       hash TEXT REFERENCES capture_blobs(hash), payload TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS capture_attachments_message ON capture_attachments(message_id);
+    CREATE INDEX IF NOT EXISTS capture_attachments_hash ON capture_attachments(hash) WHERE hash IS NOT NULL;
     CREATE TABLE IF NOT EXISTS capture_chunks (
       id TEXT PRIMARY KEY, attachment_id TEXT NOT NULL REFERENCES capture_attachments(id) ON DELETE CASCADE,
       ordinal INTEGER NOT NULL, payload TEXT NOT NULL, UNIQUE(attachment_id,ordinal));
@@ -280,19 +281,45 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
     if (query.to) { sql += ' AND julianday(created_at)<=julianday(?)'; args.push(query.to); }
     return { query, args, where: sql };
   }
+  const dataVersion = db.prepare('PRAGMA data_version');
+  // SQLite counts local writes including triggers and writes through a shared connection.
+  const localWriteVersion = db.prepare('SELECT total_changes() AS n');
+  function versionKey() {
+    // Never cache uncommitted state, which may later be rolled back.
+    if (db.isTransaction) return null;
+    return `${dataVersion.get()!.data_version}:${localWriteVersion.get()!.n}`;
+  }
+  let statsCache: { key: string; value: z.infer<typeof CaptureStatsSchema> } | undefined;
+  let unbatchedCache: { key: string; accountId: string; value: boolean } | undefined;
+  function hasUnbatched(accountId: string) {
+    const key = versionKey();
+    if (unbatchedCache?.key === key && unbatchedCache.accountId === accountId) return unbatchedCache.value;
+    const value = !!db.prepare(`SELECT 1 FROM capture_messages m WHERE m.account_id=? AND m.deleted=0
+      AND NOT EXISTS(SELECT 1 FROM capture_batch_messages bm WHERE bm.message_id=m.id) LIMIT 1`).get(accountId);
+    if (key !== null) unbatchedCache = { key, accountId, value };
+    return value;
+  }
   function statistics() {
+    const key = versionKey();
+    if (statsCache?.key === key) return { ...statsCache.value };
     const count = (sql: string) => Number(db.prepare(sql).get()!['n']);
     const attachmentScope = `EXISTS(SELECT 1 FROM capture_messages m WHERE m.id=capture_attachments.message_id AND ${scope('m.account_id')})`;
-    return CaptureStatsSchema.parse({
+    const value = CaptureStatsSchema.parse({
       messages: count(`SELECT count(*) AS n FROM capture_messages WHERE deleted=0 AND ${scope()}`),
       attachments: count(`SELECT count(*) AS n FROM capture_attachments WHERE json_extract(payload,'$.status')!='deleted' AND ${attachmentScope}`),
-      attachmentBytes: count(`SELECT coalesce(sum(length(bytes)),0) AS n FROM capture_blobs WHERE EXISTS(SELECT 1 FROM capture_attachments JOIN capture_messages m ON m.id=capture_attachments.message_id WHERE capture_attachments.hash=capture_blobs.hash AND ${scope('m.account_id')})`),
+      attachmentBytes: count(`SELECT coalesce(sum(length(b.bytes)),0) AS n
+        FROM (SELECT DISTINCT a.hash FROM capture_attachments a
+          JOIN capture_messages m ON m.id=a.message_id
+          WHERE a.hash IS NOT NULL AND ${scope('m.account_id')}) h
+        JOIN capture_blobs b ON b.hash=h.hash`),
       pendingMessages: count(`SELECT count(*) AS n FROM capture_messages m WHERE deleted=0 AND ${scope('m.account_id')} AND NOT EXISTS(SELECT 1 FROM capture_batch_messages bm WHERE bm.message_id=m.id)`),
       batches: count(`SELECT count(*) AS n FROM capture_batches WHERE ${scope()}`),
       pendingBatches: count(`SELECT count(*) AS n FROM capture_batches WHERE status IN ('pending','preparing','requesting','result-ready') AND ${scope()}`),
       uncertainBatches: count(`SELECT count(*) AS n FROM capture_batches WHERE status='uncertain' AND ${scope()}`),
       failedAttachments: count(`SELECT count(*) AS n FROM capture_attachments WHERE json_extract(payload,'$.status') IN ('failed','too-large','encrypted','unsupported') AND ${attachmentScope}`),
     });
+    if (key !== null) statsCache = { key, value };
+    return { ...value };
   }
   function attachmentWait(messageIds: string[], retryable: boolean, error: string, at: string) {
     if (retryable && platform === 'wechat' && messageIds.some(id => {
@@ -499,6 +526,8 @@ export function createCaptureStore(path: string, internal: { platform?: CaptureP
     sealBatches(options: { now?: string; force?: boolean; accountId?: string; groupId?: string; maxMessages?: number } = {}): CaptureBatch[] {
       const at = InstantSchema.parse(options.now ?? nowInstant());
       const max = z.number().int().min(1).max(1000).parse(options.maxMessages ?? 100);
+      const { accountId } = config();
+      if (!accountId || !hasUnbatched(accountId)) return [];
       return transaction(() => {
         const active = config(); if (!active.accountId) return [];
         const sealed: CaptureBatch[] = [];

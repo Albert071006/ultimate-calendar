@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +17,47 @@ function close(store: CaptureStore) { store.close(); stores.splice(stores.indexO
 afterEach(() => { for (const store of stores.splice(0)) store.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 describe('capture store', () => {
+  it('reuses both cached reads until a write on the shared connection', () => {
+    const database = openDatabase(':memory:');
+    try {
+      const store = createCaptureStore(':memory:', { database }); enabled(store);
+      const prepare = vi.spyOn(database, 'prepare');
+      store.stats(); store.sealBatches();
+      store.stats(); store.sealBatches();
+      const reads = () => prepare.mock.calls.filter(([sql]) => /SELECT DISTINCT a.hash|SELECT 1 FROM capture_messages m WHERE m.account_id=/.test(sql));
+      expect(reads()).toHaveLength(2);
+      database.exec("UPDATE capture_meta SET payload=payload WHERE id='revision'");
+      store.stats(); store.sealBatches();
+      expect(reads()).toHaveLength(4);
+    } finally { database.close(); }
+  });
+
+  it('invalidates idle and statistics caches for local and external writes without exposing cached objects', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'capture-cache-')); dirs.push(dir);
+    const path = join(dir, 'planner.sqlite'), store = make(path); enabled(store);
+    const other = make(path);
+    store.stats().messages = 99;
+    expect(store.stats().messages).toBe(0);
+    expect(store.sealBatches()).toEqual([]);
+    const writer = openDatabase(path);
+    try {
+      writer.exec('BEGIN IMMEDIATE');
+      expect(store.sealBatches()).toEqual([]);
+      writer.exec('ROLLBACK');
+      other.ingest([incoming('one')], t0);
+      expect(store.stats().pendingMessages).toBe(1);
+      expect(store.sealBatches({ force: true })).toHaveLength(1);
+      expect(store.stats().pendingMessages).toBe(0);
+      expect(store.sealBatches()).toEqual([]);
+      store.ingest([incoming('two')], t0);
+      expect(store.stats().messages).toBe(2);
+      expect(store.sealBatches({ force: true })).toHaveLength(1);
+      writer.exec('DELETE FROM capture_batch_messages');
+      expect(store.stats().pendingMessages).toBe(2);
+      expect(store.sealBatches({ force: true })).toHaveLength(1);
+    } finally { writer.close(); }
+  });
+
   it.each(['', 'AA==', 'AAA=', 'AAAA', '+/8='])('accepts canonical attachment encoding %j', encoded => {
     const state = emptyCaptureState(), bytes = Buffer.from(encoded, 'base64');
     state.blobs.push({ hash: createHash('sha256').update(bytes).digest('hex'), bytes: encoded });

@@ -6,7 +6,7 @@ import { distilledHash, legacyCandidateKey, projectDistilledFields, type SafeDis
 import { LocalEvidenceLinkSchema, type LocalEvidenceLink } from './evidence-index';
 
 export interface CandidatePage { items: SafeDistillation[]; localLinks: LocalEvidenceLink[]; cursor: number; done: boolean; examined: number; privacyRejected: number; schemaRejected: number }
-export interface CandidateReader { readonly fingerprint: string; scan(cursor?: number, limit?: number): CandidatePage; close(): void }
+export interface CandidateReader { readonly fingerprint: string; dataVersion(): number; scan(cursor?: number, limit?: number): CandidatePage; close(): void }
 
 /** No defaults and no discovery. This connection never initializes, migrates or recovers the desktop database. */
 export function createCandidateReader(sourceDatabase: string): CandidateReader {
@@ -22,29 +22,44 @@ export function createCandidateReader(sourceDatabase: string): CandidateReader {
   const database = db;
   let closed = false;
   const lineage = database.prepare("SELECT id,json_extract(payload,'$.revisionOfId') AS revision_of,json_extract(payload,'$.duplicateOfId') AS duplicate_of FROM records WHERE kind='candidate' AND id=?");
-  const query = database.prepare(`SELECT c.rowid AS position,c.id AS local_candidate_id,json_extract(c.payload,'$.version') AS local_version,json_extract(c.payload,'$.sourceIds') AS local_source_ids,
+  // Seek by rowid so stopping the iterator at the page boundary avoids sorting all candidates.
+  const query = database.prepare(`SELECT c.rowid AS position,c.id AS local_candidate_id,json_extract(c.payload,'$.version') AS local_version,c.payload -> '$.sourceIds' AS local_source_ids,
     json_object('title',json_extract(c.payload,'$.title'),'action',json_extract(c.payload,'$.action'),
       'benefit',json_extract(c.payload,'$.benefit'),'benefitKind',json_extract(c.payload,'$.benefitKind'),
       'potentialBenefit',json_extract(c.payload,'$.potentialBenefit'),'conditions',json_extract(c.payload,'$.conditions'),
       'uncertainties',json_extract(c.payload,'$.uncertainties'),'deadline',json_extract(c.payload,'$.deadline'),
       'eventStart',json_extract(c.payload,'$.eventStart'),'eventEnd',json_extract(c.payload,'$.eventEnd'),
-      'location',json_extract(c.payload,'$.location')) AS distilled,
-    (SELECT json_group_array(json_object('account',json_extract(s.payload,'$.captureRef.accountId'),'group',json_extract(s.payload,'$.captureRef.groupId')))
-      FROM json_each(c.payload,'$.sourceIds') refs JOIN records s ON s.kind='source' AND s.id=refs.value
-      WHERE json_type(s.payload,'$.captureRef.accountId')='text' AND json_type(s.payload,'$.captureRef.groupId')='text') AS private_tokens
-    FROM records c WHERE c.kind='candidate' AND c.rowid>? AND json_extract(c.payload,'$.status')='pending'
-      AND EXISTS (SELECT 1 FROM json_each(c.payload,'$.sourceIds') refs JOIN records s ON s.kind='source' AND s.id=refs.value
-        WHERE json_type(s.payload,'$.captureRef.accountId')='text' AND json_type(s.payload,'$.captureRef.groupId')='text')
-    ORDER BY c.rowid LIMIT ?`);
+      'location',json_extract(c.payload,'$.location')) AS distilled
+    FROM records c NOT INDEXED WHERE c.kind='candidate' AND c.rowid>? AND json_extract(c.payload,'$.status')='pending'
+    ORDER BY c.rowid`);
+  const source = database.prepare(`SELECT json_extract(payload,'$.captureRef.accountId') AS account,
+    json_extract(payload,'$.captureRef.groupId') AS group_id FROM records WHERE kind='source' AND id=?
+    AND json_type(payload,'$.captureRef.accountId')='text' AND json_type(payload,'$.captureRef.groupId')='text'`);
+  const version = database.prepare('PRAGMA data_version');
   return {
     fingerprint,
+    dataVersion() { return Number(version.get()!.data_version); },
     scan(cursor = 0, limit = 200) {
       if (!Number.isSafeInteger(cursor) || cursor < 0 || !Number.isInteger(limit) || limit < 1 || limit > 1000) throw new BridgeFault('configuration');
       try {
-        const rows = query.all(cursor, limit); const page: CandidatePage = { items: [], localLinks: [], cursor, done: rows.length < limit, examined: rows.length, privacyRejected: 0, schemaRejected: 0 };
-        for (const row of rows) {
+        const page: CandidatePage = { items: [], localLinks: [], cursor, done: true, examined: 0, privacyRejected: 0, schemaRejected: 0 };
+        const cache = new Map<string, { account: string; group: string }[]>();
+        function lookup(id: string) {
+          const cached = cache.get(id);
+          if (cached) return cached;
+          const ref = source.get(id);
+          const refs = ref ? [{ account: String(ref.account), group: String(ref.group_id) }] : [];
+          cache.set(id, refs);
+          return refs;
+        }
+        for (const row of query.iterate(cursor)) {
+          const sourceIds = JSON.parse(String(row.local_source_ids));
+          if (!Array.isArray(sourceIds)) continue;
+          const refs = sourceIds.flatMap(id => typeof id === 'string' ? lookup(id) : []);
+          if (!refs.length) continue;
+          page.examined++;
           page.cursor = Number(row.position);
-          const tokens = (JSON.parse(String(row.private_tokens)) as { account: string; group: string }[]).flatMap(value => [value.account, value.group, ...(value.account.startsWith('wechat:') ? [value.account.slice('wechat:'.length)] : [])]);
+          const tokens = refs.flatMap(value => [value.account, value.group, ...(value.account.startsWith('wechat:') ? [value.account.slice('wechat:'.length)] : [])]);
           const ancestorIds: string[] = []; let id = String(row.local_candidate_id);
           while (id && !ancestorIds.includes(id) && ancestorIds.length < 100) {
             ancestorIds.push(id); const ancestor = lineage.get(id); if (!ancestor) break;
@@ -55,9 +70,10 @@ export function createCandidateReader(sourceDatabase: string): CandidateReader {
           const projected = projectDistilledFields(JSON.parse(String(row.distilled)), tokens, { eventId, eventRevision: [ancestorIds.length, Number(row.local_version)], legacyCandidateKey: legacyCandidateKey(ancestorIds.at(-1)!) });
           if (projected.ok) {
             page.items.push(projected.value);
-            page.localLinks.push(LocalEvidenceLinkSchema.parse({ distilledId: projected.value.item.distilledId, eventId, ancestorIds, candidateId: row.local_candidate_id, sourceIds: JSON.parse(String(row.local_source_ids)) }));
+            page.localLinks.push(LocalEvidenceLinkSchema.parse({ distilledId: projected.value.item.distilledId, eventId, ancestorIds, candidateId: row.local_candidate_id, sourceIds }));
           }
           else if (projected.reason === 'privacy') page.privacyRejected++; else page.schemaRejected++;
+          if (page.examined === limit) { page.done = false; break; }
         }
         return page;
       } catch { throw new BridgeFault('source'); }

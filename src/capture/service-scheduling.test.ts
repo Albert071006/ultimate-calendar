@@ -11,7 +11,7 @@ import { createCaptureStore } from './store';
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); vi.useRealTimers(); });
 
-function fixture(time: string, options: { runModel?: ModelRequestRunner; offPeakOnly?: boolean } = {}) {
+function fixture(time: string, options: { runModel?: ModelRequestRunner; offPeakOnly?: boolean; onChanged?: () => void } = {}) {
   vi.useFakeTimers(); vi.setSystemTime(new Date(time));
   const repository = createRepository(':memory:'), store = createCaptureStore(':memory:');
   store.saveConfig({ ...store.config(), enabled: true, accountId: '100', groupIds: ['200'], offPeakOnly: options.offPeakOnly ?? true });
@@ -25,7 +25,7 @@ function fixture(time: string, options: { runModel?: ModelRequestRunner; offPeak
   const extract = vi.fn(async () => ({ status: 'ready' as const, warnings: [], parts: [{ text: '合成文档正文', locator: '正文' }] }));
   const getApiKey = vi.fn(async () => 'synthetic-api');
   let bridge!: BridgeOptions;
-  const service = createCaptureService({ store, repository, getApiKey, fetch: fetcher, extract, downloader, runModel: options.runModel,
+  const service = createCaptureService({ store, repository, onChanged: options.onChanged, getApiKey, fetch: fetcher, extract, downloader, runModel: options.runModel,
     credentials: { get: async () => 'synthetic-token', set: async () => {}, status: () => ({ configured: true }) },
     bridgeFactory: config => {
       bridge = config;
@@ -54,6 +54,17 @@ function fixture(time: string, options: { runModel?: ModelRequestRunner; offPeak
 }
 
 describe('automatic capture scheduling', () => {
+  it('does not notify observers on idle ticks', async () => {
+    const onChanged = vi.fn();
+    const { service, store } = fixture('2026-10-23T12:00:00+08:00', { onChanged, offPeakOnly: false });
+    store.saveConfig({ ...store.config(), enabled: false, analysisEnabled: true });
+    const seal = vi.spyOn(store, 'sealBatches');
+    await service.start();
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(seal).toHaveBeenCalledTimes(2);
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
   it('seals automatically five minutes after arrival without another message or user action', async () => {
     const f = fixture('2026-12-07T12:30:00+08:00');
     await f.service.start(); f.ingest('first', '合成课程明天交报告');
