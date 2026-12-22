@@ -2,7 +2,7 @@ import { LedgerContextIntentSchema, ledgerPromptContext, initialLedgerDetailIds 
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { ledgerAccounts, LedgerEntryDraftSchema, LedgerRulesSchema, formatLedgerMoney, ledgerToday, type LedgerSnapshot, type LedgerMutationRequest, type LedgerQuery, type LedgerEntry, type LedgerSummary, type LedgerAccountId, type LedgerRules } from '../shared/ledger';
-import type { LedgerIntent, LedgerItemPriceEvidence } from '../shared/ledger-command';
+import type { LedgerIntent } from '../shared/ledger-command';
 import type { CommandRequest } from '../shared/contracts';
 import type { ChatMessage } from './deepseek';
 import { WorkflowError } from './deepseek';
@@ -21,7 +21,7 @@ const money = formatLedgerMoney;
 const amountText = (cents: number | null) => cents === null ? '未知' : `¥${money(cents)}`;
 export const ledgerRoutingInstructions = `日历与记账分流：真实消费、付款、收入、转账、充值、退款、AA/报销、借入、借出、还钱、收回借款、利息、欠款查询、新增银行或店铺账户、账户余额、账单查询总结、账目更正和记账规则修改，返回 kind=ledger。金额、日期和支付账户的具体补全交给账本解析器，不在日历路由阶段重复问一轮，不自行计算余额或声称已记账。
 context.availableServices.ledger=true 表示已连接本地账本，能读取完整明细、账户与统计。当前路由阶段刻意不附带账目；需要账目时返回kind=ledger，后续会读取。不要因为此阶段没有账单明细就回答“只能看到日历”“无法查询”或要求用户另贴账单。询问“待收回/代垫还有多少”“这待收回的300块是哪来的”“这笔钱为什么算在这里”等统计来源与明细解释也属于ledger；数字可能是界面金额的近似说法，不是待记的新支出。context.currentLedgerView 是当前账单月份和页签提示，仅辅助理解“这里/这笔/这个月的图表”，明确的日期和跨页请求优先。
-日常记账常省略“花了、元、记账”或空格；项目＋金额＋支付账户已经是记账表达，例如“vpn14 支付宝”应交给账本解析器理解 VPN 支出14元、支付宝，不要求再明确是消费还是日历。“早餐8微信”“打车 18.5 支付宝”同理。数字也可能是产品型号，例如“iPhone14 支付宝”不能直接当成14元；有消费语境也交给账本解析器，只追问真正缺少的金额。
+“乐高4418支付宝”“午饭26.49支付宝”“VPN14支付宝”“早餐8微信”等省略动词、单位或空格的交易直接返回 kind=ledger。由账本解析器结合上下文识别名称、金额和账户。
 上一轮询问“记账还是日历”，当前回答“记账/消费/记一笔”，即已选定 ledger，必须结合之前用户那条交易描述继续，不再问用途、金额、账户等已经提供的字段。上一轮账本追问账户/日期/金额，当前“支付宝”等短答也返回 ledger；已保存消费的补充账户只更正原笔。撤销上一笔记账返回 ledger。仅说安排购物/明天交费等未来计划仍属日历；同一请求同时要求日历与记账而不能完整处理时才问澄清。context.currentUiDomain 只是当前页面提示，不限制跨页使用。`;
 
 /** Only a bookkeeping request receives these records. Ordinary calendar routing contains no ledger. */
@@ -67,10 +67,9 @@ export function ledgerMessages(context: ReturnType<typeof ledgerContext>, reques
 分类规则：context.categories 只是历史账目中出现过的分类，不是白名单，也不是必须选取的枚举。分类是开放文本，可直接在createEntry.values.category填写新的合适名称，保存账目后自动出现在分类中，无需createCategory操作，也无需为了新增分类追问。常用分类建议：${LEDGER_CATEGORY_SUGGESTIONS.join('、')}；建议同样不是白名单。
 先尊重用户明确指定的分类及已保存的自定义分类习惯；没有明确指定时，按本次交易的用途判断，同义的已有分类优先复用，避免仅因措辞不同创建重复类别。不能因为历史只有餐饮、最近一笔是餐饮或用同一个支付账户，就把本次其他消费也归为餐饮。例如“快递费12元支付宝”应归快递物流，“打车18元微信”归交通，“VPN14元支付宝”归软件服务，“早餐8元微信”归餐饮；这些只是分类示例，不是待记交易。购买食品后快递送达仍按食品用途分类，不能只看到“快递”一词就机械归为快递物流。交易已明确但分类信息不足时用其他，不默认餐饮，不因缺少分类而阻止已明确的记账。
 分类只是统计标签，不决定收支性质、金额、个人承担或账户资金流。更正已有账目时只修改用户授权字段；仅补账户、日期或更正金额时保留原分类，不顺带重分类，也不根据新分类规则批量改旧账。
-日常口语可省“花了、元”或空格，如“vpn14 支付宝”=VPN服务支出14元、支付宝，按北京时间今天；“早餐8微信”=早餐8元、微信。仍需区别产品型号和交易金额，例如仅有“iPhone14 支付宝”时金额未知，不机械地取14。只省略日期时沿用当天默认，不再要求补日期。
-同一项目可有多笔付款，例如“样书邮费12微信加8支付宝”表示两笔邮费，分别是微信12元、支付宝8元。用户补充“两笔都是邮费”时，沿用前面各笔的金额和账户。用户明确说一笔消费由两个账户共同支付时，用一条账目分别列出两笔扣款。
-商品、游戏、书名和型号可以带数字。先从用户原句分出完整名称、实际收付金额和账户，再为每笔生成账目。名称含数字且价格已给出时，在该条 createEntry 或 updateEntry 的 itemPriceEvidence 里逐字摘取 itemText（只含商品名称）和 priceText（只含该笔金额，原文有币种或单位时一并摘取）。例如“月港巡游3充值6.5支付宝”取“月港巡游3”和“6.5”，title 保留名称里的3，amountCents=650。同一句出现两笔时分别摘取各自的名称和金额。不能用名称中的数字补价格，也不能跨笔借用金额。原文确实缺价格才询问。
-分多句补全同一请求：先前用户“vpn14 支付宝”，助手问“记账还是日历？”，当前用户“记账”，说明此前VPN14元支付宝是要入账，信息已足够，应createEntry，不再问已知字段。先前用户“记账，买VPN”，助手问金额和账户，当前“14 支付宝”也应合并处理。反过来，已保存的“午饭20元”再补“支付宝”应updateEntry原笔，不新增；“谢谢”只说明无须继续，不再执行。没有真实交易描述而只说“记账”时才问项目与金额。记录读取：entryIndex 用 columns 定义列顺序、rows 保存逐条摘要，摘要不是完整账目。entries 仅含本轮已读取的完整记录；recordCount 是全账本数量，providedRecordCount 是索引数量，providedDetailCount 是完整记录数量，不能把索引当作全部账本。需要补充原记录时返回 {"kind":"read_entries","ids":["索引中的真实id"]}，应用读取后继续本次解析，不会因此保存账目。修改、作废、关联退款、报销、AA返款或还款前必须读取所引用记录的完整详情；不能凭摘要推算未提供字段。schema=${JSON.stringify(z.toJSONSchema(LedgerContextIntentSchema))}
+日常记账常省略“花了、元”或空格。按语义拆出项目、实际收付金额和账户，信息明确就直接入账。title 只写项目名，保留名称中的数字，不带交易金额。例如“乐高4418支付宝”是乐高支出4418元，“午饭26.49支付宝”“VPN14支付宝”“早餐8微信”同理。“星屿2充值9.9支付宝”是星屿2充值9.9元。只有确实缺金额（如“买了iPhone17”）或金额、流向有歧义时才追问。
+“样书邮费12微信加8支付宝”记两笔邮费，微信12元、支付宝8元。明确是一笔消费分账户付款时，用一条账目列出各笔扣款。
+追问后收到“金额”“是金额”“支付宝”“保存账目”等明确答复，结合上文直接生成账目，不重复追问。已保存的消费补账户用updateEntry更正原笔。记录读取：entryIndex 用 columns 定义列顺序、rows 保存逐条摘要，摘要不是完整账目。entries 仅含本轮已读取的完整记录；recordCount 是全账本数量，providedRecordCount 是索引数量，providedDetailCount 是完整记录数量，不能把索引当作全部账本。需要补充原记录时返回 {"kind":"read_entries","ids":["索引中的真实id"]}，应用读取后继续本次解析，不会因此保存账目。修改、作废、关联退款、报销、AA返款或还款前必须读取所引用记录的完整详情；不能凭摘要推算未提供字段。schema=${JSON.stringify(z.toJSONSchema(LedgerContextIntentSchema))}
 query只用于用户明确要求的只读查账。返回query会结束本轮并直接向用户展示查询结果，应用不会继续解析，也不会保存账目。记账、报销、退款、AA返款、借入、借出、归还或收回借款、转账、充值、余额核对、更正、作废等写入请求绝不能返回query。需要核对索引记录的完整字段时用read_entries。若原记录金额不足、无法唯一匹配或可能需要跨标题合并（例如同名原消费合计小于报销金额，同日或近期另有未冲减消费），返回clarification，说明从已核对记录确认的项目、金额与差额，列出相近候选，请用户确认要关联或冲减的原记录，或是否只记实际到账且不关联原消费。不要猜测分配或编造id。
 金额全部用整数分，例如20元=2000，不能输出元作为分。人民币，北京时间消息当天默认日期；明确日期优先，date与month必须一致。新记录key用new:0、new:1；引用上下文实际id/version，禁止编造。date未知但月份已知设null保留dateNote，不能乱定单日。未提供交易时刻保留occurredAt=null；明确“刚刚/现在”才使用context.now。个人承担不明的AA保留personalCents=null，不虚构比例。
 普通expense amountCents实际付款，personalCents本人承担，cashflows实际账户负金额；未说账户用accountId:null，可先记真实消费再由服务追问。后续补充账户须updateEntry原笔，仅patch cashflows，不新建。更新只patch用户明确要求的字段，其他字段省略；金额更正需同步相关cashflows及已知个人承担，不能把AA个人份额猜成全额。所有更正note写原因。
@@ -100,18 +99,6 @@ function newLedgerEntryIds(intent: LedgerMutationIntent, operationId: string) {
     newKeys.set(change.key,`entry:${createHash('sha256').update(`${operationId}:${index}`).digest('hex')}`);
   }
   return newKeys;
-}
-
-export function ledgerItemPrices(intent: LedgerMutationIntent, operationId: string) {
-  const evidence = new Map<string, LedgerItemPriceEvidence>();
-  const newKeys = newLedgerEntryIds(intent, operationId);
-  for (const change of intent.changes) {
-    if ((change.type === 'createEntry' || change.type === 'updateEntry') && change.itemPriceEvidence) {
-      const key = change.type === 'createEntry' ? change.key : change.id;
-      evidence.set(newKeys.get(key) ?? key, change.itemPriceEvidence);
-    }
-  }
-  return evidence;
 }
 
 export function ledgerChanges(intent: LedgerMutationIntent, snapshot: LedgerSnapshot, request: CommandRequest, knownIds: Set<string>, now = new Date().toISOString()): LedgerMutationRequest['changes'] {

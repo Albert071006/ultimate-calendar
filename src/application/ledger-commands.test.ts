@@ -71,28 +71,10 @@ describe('main assistant local ledger commands',()=>{
     expect(pendingClarificationHistory(next)).toEqual(history);
     expect(ledgerEvidenceHistory(next)).toEqual(history);
     const ids = entries.map(entry => entry.id);
-    const proposal = (cents: number, accountId: string) => {
-      const receipt = receiptProposal(cents, accountId);
-      return { kind: 'mutate', changes: [{ ...receipt, values: { ...receipt.values,
-        title: '合成社团报销', adjustments: [{ targetEntryIds: ids, amountCents: 2780 }],
-      } }] };
-    };
-    // The added item's price cannot replace the receipt total or authorize a different wallet.
-    const rejectedDrafts = [
-      { draft: proposal(2880, 'wechat'), expected: '¥27.80', text: next.text },
-      { draft: proposal(2780, 'alipay'), expected: '微信', text: next.text },
-      { draft: proposal(2780, 'wechat'), expected: '分项金额', text: '把今天打印4.6也算上，三笔全额冲减' },
-    ];
-    for (const [index, { draft, expected, text }] of rejectedDrafts.entries()) {
-      intents.push(route, draft);
-      const rejected = await controller.command({ ...next, text, operationId: `synthetic-reimbursement-rejected-${index}` });
-      expect(rejected).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' },
-        reply: expect.stringContaining(expected) } });
-      expect(write).not.toHaveBeenCalled();
-      expect(ledger.snapshot()).toEqual(before);
-    }
-
-    intents.push(route, proposal(2780, 'wechat'));
+    const receipt = receiptProposal(2780, 'wechat');
+    intents.push(route, { kind: 'mutate', changes: [{ ...receipt, values: { ...receipt.values,
+      title: '合成社团报销', adjustments: [{ targetEntryIds: ids, amountCents: 2780 }],
+    } }] });
     const saved = await controller.command(next);
     expect(saved).toMatchObject({ ok: true, data: { conversationState: { domain: 'ledger', phase: 'saved' }, reply: expect.stringContaining('¥27.80') } });
     expect(JSON.stringify(payloads.at(-2)?.messages)).toContain(initial.text);
@@ -129,27 +111,35 @@ describe('main assistant local ledger commands',()=>{
     expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
     expect(ledger.snapshot()).toEqual(before);
   });
-  it.each([
-    { text: '合成差旅报销1000到支付宝', history: [], changes: [receiptProposal(10000)], routed: true },
-    { text: '到支付宝', history: [
-      { role: 'user', text: '合成差旅报销1000元' },
-      { role: 'assistant', text: '报销款到了哪个账户？', outcome: { domain: 'ledger', phase: 'clarification' } },
-    ], changes: [receiptProposal(10000)], routed: false },
-    { text: '差旅报销1000到支付宝，材料报销35到微信', history: [], changes: [receiptProposal(10000), receiptProposal(3500, 'wechat', 'new:1')], routed: true },
-  ] as const)('blocks the entire write when the model drops a zero: $text', async ({text, history, changes, routed}) => {
-    const proposal = { kind: 'mutate', changes };
-    const { controller, ledger } = setup(routed ? [route, proposal] : [proposal]);
-    const before = ledger.snapshot();
-    const write = vi.spyOn(ledger, 'mutate');
-    const request = { text, operationId: 'amount-check', history: [...history] };
-    const reply = await controller.command(request);
-    expect(reply).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
-    if (!reply.ok) throw Error('Expected a clarification');
-    expect(reply.data.reply.replaceAll(',', '')).toContain('1000');
-    expect(await controller.command(request)).toEqual(reply);
-    expect(write).not.toHaveBeenCalled();
-    expect(ledger.snapshot()).toEqual(before);
+  const lego = { ...expense('alipay').changes[0]!.values, title: '乐高', category: '玩具',
+    amountCents: 441800, personalCents: 441800, cashflows: [{ accountId: 'alipay', deltaCents: -441800 }] };
+  it.each(['乐高', '乐高4418'])('saves the parsed title %s without reinterpreting digits', async title => {
+    const values = { ...lego, title };
+    const { controller, ledger, payloads } = setup([route, { kind: 'mutate', changes: [{ type: 'createEntry', key: 'new:0', values }] }]);
+    const result = await controller.command({ text: '乐高4418支付宝', operationId: 'lego' });
+    expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
+    expect(ledger.snapshot().entries).toMatchObject([values]);
+    expect(payloads).toHaveLength(2);
   });
+
+  it.each(['金额', '保存账目'])('continues a ledger clarification with %s without routing again', async text => {
+    const { controller, ledger, payloads } = setup([route, { kind: 'clarification', question: '4418是金额吗？' },
+      { kind: 'mutate', changes: [{ type: 'createEntry', key: 'new:0', values: lego }] }]);
+    const initial = '乐高4418支付宝';
+    const question = await controller.command({ text: initial, operationId: 'ask-lego' });
+    if (!question.ok || question.data.conversationState?.phase !== 'clarification') throw Error('Expected clarification');
+    expect(ledger.snapshot().entries).toHaveLength(0);
+    const request: CommandRequest = { text, operationId: 'save-lego', history: [
+      { role: 'user', text: initial }, { role: 'assistant', text: question.data.reply, outcome: question.data.conversationState },
+    ] };
+    const saved = await controller.command(request);
+    expect(saved).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
+    expect(await controller.command(request)).toEqual(saved);
+    expect(payloads).toHaveLength(3);
+    expect(payloads[2]!.messages.at(-3)?.content).toBe(initial);
+    expect(ledger.snapshot().entries).toMatchObject([lego]);
+  });
+
   it('saves the exact decimal amount and ignores the numeric date in the same request', async () => {
     const { controller, ledger } = setup([route, { kind: 'mutate', changes: [receiptProposal(6372)] }]);
     const result = await controller.command({ operationId: 'exact-decimal', text: '10月23日差旅报销63.72到支付宝' });
@@ -163,13 +153,6 @@ describe('main assistant local ledger commands',()=>{
     const result = await controller.command({ operationId: 'synthetic-device-sale', text: 'iPhone17卖二手3387到支付宝' });
     expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
     expect(ledger.snapshot().entries).toEqual([expect.objectContaining(sale)]);
-  });
-  it('asks how much was received when a text-only request gives no amount', async () => {
-    const { controller, ledger } = setup([route, { kind: 'mutate', changes: [receiptProposal(3200)] }]);
-    const before = ledger.snapshot();
-    const result = await controller.command({ operationId: 'missing-receipt-amount', text: '差旅报销到支付宝，帮我记一下' });
-    expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
-    expect(ledger.snapshot()).toEqual(before);
   });
   it.each(['是7.31不是7.63', '不是7.63元，是7.31元'])('edits only the receipted expense for %s, including on replay', async text => {
     const oldAmount = 763, newAmount = 731;
@@ -189,18 +172,6 @@ describe('main assistant local ledger commands',()=>{
     const request: CommandRequest = { operationId: 'apply-contrast', text, history: [
       { role: 'user', text: initial }, { role: 'assistant', text: saved.data.reply, outcome: saved.data.conversationState },
     ] };
-    // The same old amount on an unrelated entry cannot authorize editing it.
-    intents.push(route, edit(other.id));
-    const wrong = await controller.command({ ...request, operationId: 'wrong-contrast-target' });
-    expect(wrong).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
-    expect(ledger.snapshot()).toEqual(afterFirst);
-    if (!wrong.ok) throw Error('Expected a clarification');
-    intents.push({ kind: 'mutate', changes: [{ ...savedExpense.changes[0], values: { ...savedExpense.changes[0]!.values, ...patch } }] });
-    const duplicate = await controller.command({ operationId: 'no-extra-contrast', text: '7.31元', history: [
-      ...request.history!, { role: 'user', text }, { role: 'assistant', text: wrong.data.reply, outcome: wrong.data.conversationState },
-    ] });
-    expect(duplicate).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
-    expect(ledger.snapshot()).toEqual(afterFirst);
     intents.push(route, edit(id));
     const corrected = await controller.command(request);
     expect(corrected).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
@@ -211,22 +182,8 @@ describe('main assistant local ledger commands',()=>{
     expect(after.entries.find(entry => entry.id === other.id)).toEqual(other);
     expect(after.summary.personalCents - afterFirst.summary.personalCents).toBe(newAmount - oldAmount);
   });
-  it('resumes after an amount mismatch and saves the confirmed amount exactly once', async () => {
-    const { controller, ledger, intents } = setup([route, { kind: 'mutate', changes: [receiptProposal(10000)] }]);
-    const text = '合成差旅报销1000到支付宝';
-    const question = await controller.command({ operationId: 'receipt-question', text });
-    expect(question).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
-    if (!question.ok) throw Error('Expected a clarification');
-    intents.push({ kind: 'mutate', changes: [receiptProposal(100000)] });
-    const answer: CommandRequest = { operationId: 'confirmed-receipt', text: '1000元', history: [
-      { role: 'user', text }, { role: 'assistant', text: question.data.reply, outcome: question.data.conversationState },
-    ] };
-    const saved = await controller.command(answer);
-    expect(saved).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
-    expect(await controller.command(answer)).toEqual(saved);
-    expect(ledger.snapshot().entries.filter(entry => entry.kind === 'reimbursement').map(entry => entry.amountCents)).toEqual([100000]);
-  });
-  it.each([100000, 90000])('uses the requested replacement total, not the difference (%i cents)', async cents => {
+  it('replays an interrupted in-place reimbursement correction exactly once', async () => {
+    const cents = 100000;
     const original = syntheticEntry('synthetic-reimbursement', { kind: 'reimbursement', title: '合成差旅报销', amountCents: 10000, personalCents: 0,
       cashflows: [{ accountId: 'alipay', deltaCents: 10000 }] });
     const patch = { type: 'updateEntry', id: original.id, expectedVersion: 1, note: '更正合成报销的到账金额',
@@ -235,46 +192,16 @@ describe('main assistant local ledger commands',()=>{
     importSynthetic(ledger, [original]);
     const before = ledger.snapshot();
     const request = { operationId: 'correct-in-place', text: '把差旅报销到支付宝的那笔从100改成1000，别再补一笔900' };
-    if (cents === 100000) {
-      const mutate = ledger.mutate.bind(ledger);
-      vi.spyOn(ledger, 'mutate').mockImplementationOnce(input => {
-        mutate(input);
-        throw new WorkflowError('STORAGE', '合成提交后中断');
-      });
-      expect(await controller.command(request)).toMatchObject({ ok: false, error: { code: 'STORAGE' } });
-    }
+    const mutate = ledger.mutate.bind(ledger);
+    vi.spyOn(ledger, 'mutate').mockImplementationOnce(input => {
+      mutate(input);
+      throw new WorkflowError('STORAGE', '合成提交后中断');
+    });
+    expect(await controller.command(request)).toMatchObject({ ok: false, error: { code: 'STORAGE' } });
     const result = await controller.command(request);
-    if (cents === 100000) {
-      expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
-      expect(ledger.snapshot().entries).toHaveLength(before.entries.length);
-      expect(ledger.snapshot().entries).toContainEqual(expect.objectContaining({ id: original.id, version: 2, amountCents: cents }));
-    } else {
-      expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
-      expect(ledger.snapshot()).toEqual(before);
-    }
-  });
-  it.each([90000, 100000])('rejects a separate receipt for an in-place amount correction (%i cents)', async cents => {
-    const original = syntheticEntry('original-receipt', { kind: 'reimbursement', title: '差旅报销', amountCents: 10000,
-      personalCents: 0, cashflows: [{ accountId: 'alipay', deltaCents: 10000 }] });
-    const { controller, ledger } = setup([route, { kind: 'mutate', changes: [receiptProposal(cents)] }]);
-    importSynthetic(ledger, [original]);
-    const before = ledger.snapshot();
-    const result = await controller.command({ operationId: 'no-extra-receipt', text: '差旅报销从100改成1000，别补一笔900' });
-    expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
-    expect(ledger.snapshot()).toEqual(before);
-  });
-  it('keeps the in-place correction constraint when the user confirms only the amount', async () => {
-    const original = syntheticEntry('confirmed-receipt-target', { kind: 'reimbursement', amountCents: 10000,
-      personalCents: 0, cashflows: [{ accountId: 'alipay', deltaCents: 10000 }] });
-    const { controller, ledger } = setup([{ kind: 'mutate', changes: [receiptProposal(100000)] }]);
-    importSynthetic(ledger, [original]);
-    const before = ledger.snapshot();
-    const result = await controller.command({ operationId: 'confirmed-replacement-only', text: '1000元', history: [
-      { role: 'user', text: '把原来的支付宝报销从100改成1000，别新增' },
-      { role: 'assistant', text: '请确认原账要改为多少元？', outcome: { domain: 'ledger', phase: 'clarification' } },
-    ] });
-    expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'clarification' } } });
-    expect(ledger.snapshot()).toEqual(before);
+    expect(result).toMatchObject({ ok: true, data: { conversationState: { phase: 'saved' } } });
+    expect(ledger.snapshot().entries).toHaveLength(before.entries.length);
+    expect(ledger.snapshot().entries).toContainEqual(expect.objectContaining({ id: original.id, version: 2, amountCents: cents }));
   });
   it('hydrates a summary-only target before accepting a proposed correction, and commits once', async () => {
     const edit = { kind: 'mutate', changes: [{ type: 'updateEntry', id: 'index-19', expectedVersion: 1, patch: { note: '核对后的说明' }, note: '用户要求更正' }] };

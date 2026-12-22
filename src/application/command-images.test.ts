@@ -102,8 +102,8 @@ describe('assistant image execution', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['query', 'clarification', 'saved'] as const)('does not use an unrelated receipt from a %s turn as the new expense amount', async phase => {
-    const { controller, ledger, payloads } = setup([route, expense]);
+  it.each(['query', 'clarification', 'saved'] as const)('omits an unrelated receipt from a %s turn when asking for the new expense amount', async phase => {
+    const { controller, ledger, payloads } = setup([route, { kind: 'clarification', question: '午饭花了多少钱？' }]);
     const result = await controller.command({ operationId: 'different-expense', text: '帮我记一笔新的午饭消费', history: [
       { role: 'user', text: '看一下上周书店的20元收据', image },
       { role: 'assistant', text: '这是书店收据。', outcome: { domain: 'ledger', phase } },

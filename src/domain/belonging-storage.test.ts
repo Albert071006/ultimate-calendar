@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
@@ -21,7 +21,9 @@ function setup() {
 }
 const course = { title: '大学物理', weekday: 1, startTime: '10:05', endTime: '11:40', firstWeek: 1, lastWeek: 16, termStart: '2026-08-31' };
 
-it('gives new courses and goals a palette color and lets tasks belong to a course', () => {
+it('gives new courses and goals a palette color and lets tasks belong to a course', ({ onTestFinished }) => {
+  vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime(new Date('2026-09-07T12:00:00+08:00'));
+  onTestFinished(() => { vi.useRealTimers(); });
   const { planner, mutate } = setup();
   expect(mutate({ type: 'create', entity: 'course', values: course }).status).toBe('applied');
   expect(mutate({ type: 'create', entity: 'goal', values: { title: '通过四级' } }).status).toBe('applied');

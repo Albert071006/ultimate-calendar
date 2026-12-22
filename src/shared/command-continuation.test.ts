@@ -57,11 +57,11 @@ describe('pending command clarification chains', () => {
     expect(pendingClarificationHistory({ text: '是', history: continued })).toEqual(continued);
   });
 
-  it.each(['是', '确认', '都是不同笔', '第一个', '80', '80元', '一共80元', '支付宝', '用微信', '杭州银行', '中国银行尾号1234', '14 支付宝', '微信 14元'])('routes the unambiguous short answer %s only to the ledger parser', text => {
+  it.each(['是', '确认', '金额', '是金额', '保存账目', '直接保存', '都是不同笔', '第一个', '80', '80元', '一共80元', '支付宝', '用微信', '杭州银行', '中国银行尾号1234', '14 支付宝', '微信 14元'])('routes the unambiguous short answer %s only to the ledger parser', text => {
     expect(isLedgerClarificationAnswer({ text, history: chain })).toBe(true);
   });
 
-  it.each(['取消', '不用了', '今天有课吗', '明天提醒我去银行', '另外再记20元', '不是第一笔', '撤销', '好的，然后删除旧账', '这个怎么回事'])('does not shortcut %s', text => {
+  it.each(['取消', '取消保存账目', '修改金额', '保存日历', '不用了', '今天有课吗', '明天提醒我去银行', '另外再记20元', '不是第一笔', '撤销', '好的，然后删除旧账', '这个怎么回事'])('does not shortcut %s', text => {
     expect(isLedgerClarificationAnswer({ text, history: chain })).toBe(false);
   });
 

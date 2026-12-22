@@ -1,3 +1,6 @@
+import { z } from 'zod';
+import { WorkflowReceiptSchema } from '../shared/contracts';
+import { LedgerContextIntentSchema } from './ledger-context-details';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LedgerIntentSchema } from '../shared/ledger-command';
 import { DEFAULT_LEDGER_RULES, LedgerEntrySchema, type LedgerEntry } from '../shared/ledger';
@@ -229,4 +232,21 @@ describe('ledger AI adaptation', () => {
     expect(reply).not.toContain('¥未知');
     expect(service.snapshot('2025-12')).toEqual(beforeQuery);
   });
+});
+
+it('accepts legacy price evidence only in persisted receipts and discards it', () => {
+  expect(JSON.stringify(z.toJSONSchema(LedgerContextIntentSchema))).not.toContain('itemPriceEvidence');
+  const changes = [
+    { type: 'createEntry', key: 'new:0', values: { kind: 'expense', title: '乐高', category: '玩具',
+      date: '2026-01-21', month: '2026-01', amountCents: 441800, personalCents: 441800,
+      cashflows: [{ accountId: 'alipay', deltaCents: -441800 }] } },
+    { type: 'updateEntry', id: 'original', expectedVersion: 1, patch: { title: '乐高' }, note: '更正' },
+  ];
+  const intent = { kind: 'mutate', changes: changes.map(change => ({
+    ...change, itemPriceEvidence: { itemText: '乐高', priceText: '4418' },
+  })) };
+  expect(LedgerContextIntentSchema.safeParse(intent).success).toBe(false);
+  const receipt = WorkflowReceiptSchema.parse({ kind: 'command', intent: null, result: null, ledgerProposal: { revision: 1, intent } });
+  expect(JSON.stringify(receipt)).not.toContain('itemPriceEvidence');
+  expect(receipt).toMatchObject({ ledgerProposal: { intent: { changes } } });
 });
